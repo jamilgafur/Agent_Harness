@@ -4,5 +4,5 @@ websockets==17.4
 pydantic==2.14.3
 networkx==3.7
 ollama==0.6.3
-httpx==0.28.1
+httpx==0.29.0
 pytest==9.2.0
