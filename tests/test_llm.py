@@ -1,5 +1,15 @@
-"""LLM client: structured-output format, bounded JSON generations."""
-from harness.llm import JSON_NUM_PREDICT, LLM
+"""LLM clients: structured-output format, bounded JSON generations, BYOK backend."""
+import pytest
+
+from harness import config
+from harness.agent.base import _llm_down
+from harness.llm import (
+    JSON_NUM_PREDICT,
+    LLM,
+    LLMAPIError,
+    OpenAICompatLLM,
+    make_llm,
+)
 
 
 class _Cap:
@@ -41,3 +51,107 @@ def test_prose_calls_stay_unbounded_and_unformatted():
     bot.chat("s", "p", json_mode=False, temperature=0.2)
     assert "format" not in bot.client.kw
     assert "num_predict" not in bot.client.kw.get("options", {})
+
+
+# ---------- BYOK: OpenAI-compatible hosted endpoints ----------
+class _Resp:
+    def __init__(self, content='{"ok": true}', status_code=200):
+        self.status_code, self._c, self.text = status_code, content, content
+
+    def json(self):
+        return {"choices": [{"message": {"content": self._c}}]}
+
+
+class _CapHTTP:
+    """Fake httpx.Client: captures the POST body, replies one canned message."""
+
+    def __init__(self, resp: _Resp | None = None):
+        self.url, self.kw, self.resp = "", None, resp or _Resp()
+
+    def post(self, url, json=None, **kw):
+        self.url, self.kw = url, json
+        return self.resp
+
+
+def _byok(resp: _Resp | None = None) -> OpenAICompatLLM:
+    bot = object.__new__(OpenAICompatLLM)
+    bot.base_url, bot.api_key = "https://api.example.com/v1", "sk-test"
+    bot.model, bot.calls = "m", 0
+    bot.client = _CapHTTP(resp)
+    return bot
+
+
+def test_byok_auth_header_and_endpoint():
+    bot = OpenAICompatLLM("https://api.example.com/v1/", "sk-test", "m")
+    assert bot.client.headers["Authorization"] == "Bearer sk-test"
+    assert bot.base_url == "https://api.example.com/v1"
+
+
+def test_byok_request_shape():
+    bot = _byok()
+    bot.chat("s", "p", temperature=0.3, num_predict=64)
+    assert bot.client.url == "https://api.example.com/v1/chat/completions"
+    body = bot.client.kw
+    assert body["model"] == "m"
+    assert body["messages"] == [{"role": "system", "content": "s"},
+                                {"role": "user", "content": "p"}]
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["max_tokens"] == 64 and body["temperature"] == 0.3
+
+
+def test_byok_schema_maps_to_json_schema_and_model_overrides():
+    bot = _byok()
+    out = bot.chat_json("s", "p", model="gpt-x", schema={"type": "object"})
+    assert out == {"ok": True}
+    body = bot.client.kw
+    assert body["model"] == "gpt-x"
+    assert body["response_format"] == {"type": "json_schema",
+                                       "json_schema": {"name": "reply", "schema": {"type": "object"}}}
+
+
+def test_byok_prose_omits_response_format_and_caps():
+    bot = _byok()
+    bot.chat("s", "p", json_mode=False)
+    assert "response_format" not in bot.client.kw
+    assert "max_tokens" not in bot.client.kw
+
+
+def test_byok_errors_triage_infra_vs_node():
+    # 5xx/429 = infra paused (release the node), 4xx = this node is bad
+    assert _llm_down(LLMAPIError(429, "slow down"))
+    assert _llm_down(LLMAPIError(503, "overloaded"))
+    assert not _llm_down(LLMAPIError(400, "bad request"))
+    bot = _byok(_Resp(content="nope", status_code=500))
+    with pytest.raises(LLMAPIError) as e:
+        bot.chat("s", "p")
+    assert e.value.status_code == 500 and _llm_down(e.value)
+
+
+def test_make_llm_selects_backend():
+    plain = make_llm({"ollama_url": "http://o:1", "model": "m"})
+    assert type(plain) is LLM and plain.model == "m"
+    byok = make_llm({"ollama_url": "http://o:1", "model": "m",
+                     "llm_base_url": "https://openrouter.ai/api/v1/",
+                     "llm_api_key": "sk"})
+    assert isinstance(byok, OpenAICompatLLM)
+    assert byok.base_url == "https://openrouter.ai/api/v1"
+    oai = make_llm({"ollama_url": "http://o:1", "model": "m", "llm_provider": "openai"})
+    assert isinstance(oai, OpenAICompatLLM) and oai.base_url == "https://api.openai.com/v1"
+
+
+def test_config_env_byok(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "sk-env")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    cfg = config.load("no-such-harness.toml")
+    assert (cfg["llm_provider"], cfg["llm_api_key"], cfg["llm_base_url"]) == \
+        ("openai", "sk-env", "https://api.groq.com/openai/v1")
+
+
+def test_config_openai_env_fallback(monkeypatch):
+    for v in ("LLM_API_KEY", "LLM_BASE_URL"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fallback")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    cfg = config.load("no-such-harness.toml")
+    assert cfg["llm_api_key"] == "sk-fallback"

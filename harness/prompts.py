@@ -15,6 +15,7 @@ DEFAULT_PROMPTS: dict[str, str] = {
   {"$from": "<id>", "path": "a.b.c"} to pull a value out of that dep's result.)
 - deps: indices of earlier siblings in YOUR list, or an id listed under Neighbors/Known —
   only for a real information need (that node's output becomes the child's material).
+  Order your list so every dep points to an earlier sibling.
 - "llm" is a virtual writer: it receives its deps' results as material and writes the prose.
   Gather with the available tools first; never answer from memory.
 Keep the parent task's qualifiers in every tool call you phrase. If Neighbors or Known

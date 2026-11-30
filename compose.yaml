@@ -8,15 +8,19 @@ services:
     restart: unless-stopped
     labels:
       com.centurylinklabs.watchtower.enable: "false"
-    # localhost-only: the API has no auth and can mediate code execution —
-    # never bind to a LAN interface
-    ports: ["${PORT:-8100}:8000"]
+    # no auth and can mediate code execution — loopback + tailnet only, never a LAN interface
+    ports:
+      - "127.0.0.1:${PORT:-8100}:8000"
+      - "100.92.15.11:${PORT:-8100}:8000"
     volumes:
       - data:/data
       - ./harness.toml:/app/harness.toml:ro
     environment:
       OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
       MODEL: ${MODEL:-qwen2.5:3b}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
       SANDBOX_URL: http://sandbox:8001
       CORE_URL: http://core:8000
       HARNESS_CONFIG: ${HARNESS_CONFIG:-}
@@ -30,6 +34,7 @@ services:
     depends_on:
       sandbox:
         condition: service_healthy
+    networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
   sandbox:
     image: harness:latest
@@ -50,6 +55,7 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
   agent:
     image: harness:latest
@@ -61,6 +67,9 @@ services:
     environment:
       OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
       MODEL: ${MODEL:-qwen2.5:3b}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
       CORE_URL: http://core:8000
       HARNESS_CONFIG: ${HARNESS_CONFIG:-}
     extra_hosts: ["host.docker.internal:host-gateway"]
@@ -69,52 +78,33 @@ services:
         condition: service_healthy
     deploy:
       replicas: 1
+    networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
-  # --- optional local LLM (opt-in): docker compose --profile local-ollama up ---
-  ollama:
-    image: ollama/ollama:latest
-    profiles: ["local-ollama"]
+  # browser VS Code with the home dir bind-mounted — program/edit files remotely
+  # (same loopback + tailnet bind as core; password auth via CODE_SERVER_PASSWORD)
+  code-server:
+    image: ghcr.io/coder/code-server:latest
     restart: unless-stopped
     labels:
       com.centurylinklabs.watchtower.enable: "false"
+      lazytainer.group: code-server   # sleeps/wakes with the host :8443 doorway (lazytainer + lazytainer-relays)
+    working_dir: /home/jgafur   # the image opens `.` as the workspace, as uid 1000 (= jgafur)
+    # no ports: the doorway is lazytainer's 8443 -> lazytainer-relay-code-server -> :8080 here,
+    # bound loopback + tailnet there; uncomment to run this stack standalone:
+    # ports:
+    #   - "127.0.0.1:${CODE_SERVER_PORT:-8443}:8080"
+    #   - "100.92.15.11:${CODE_SERVER_PORT:-8443}:8080"
     volumes:
-      - ollama_models:/root/.ollama
+      - /home/jgafur:/home/jgafur
     environment:
-      OLLAMA_NUM_CTX: "4096"          # 6GB VRAM budget on this box
-      OLLAMA_KEEP_ALIVE: 30m
-      # one slot on this box: cap the wait line so client-abandoned or piled-up
-      # requests fail fast (503) instead of queueing into a runner meltdown
-      OLLAMA_MAX_QUEUE: "8"
-    deploy:
-      resources:
-        limits:
-          memory: 8G # was uncapped — models spill to RAM past the 6GB VRAM budget
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    healthcheck:
-      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
-      interval: 10s
-      timeout: 5s
-      retries: 12
-      start_period: 20s
-    # internal-only: host :11434 belongs to the remote-aistack relay
-
-  ollama-pull:
-    image: ollama/ollama:latest
-    profiles: ["local-ollama"]
-    entrypoint: ["sh", "-c", "sleep 3 && ollama pull $$MODEL"]
-    environment:
-      OLLAMA_HOST: http://ollama:11434
-      MODEL: ${MODEL:-qwen2.5:3b}
-    depends_on:
-      ollama:
-        condition: service_healthy
-    restart: "no"
+      HOME: /home/jgafur   # settings & extensions persist in ~/.config, ~/.local/share/code-server
+      PASSWORD: ${CODE_SERVER_PASSWORD:?set CODE_SERVER_PASSWORD in .env}
+    networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
 volumes:
   data:
   workspace:
-  ollama_models:
+
+networks:
+  home-server-net:
+    external: true

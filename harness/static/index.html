@@ -11,28 +11,38 @@
     --acc:#5a9bff; --ok:#3fb950; --warn:#e3b341; --wait:#d29922; --err:#f85149; --violet:#bc4cf0;
     --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+    /* ---- type scale (rem) ----
+       All HTML text derives from this scale, and rem tracks the root font-size,
+       which the settings "font size" control sets (12–22px, default 16). Raising
+       the control scales the whole UI at once. SVG DAG text is deliberately NOT
+       rem-based: node-box geometry (W/H/CW/RH in the script) is fixed px, so the
+       canvas fit/zoom buttons are its size control. */
+    --fs-2xs:.75rem; --fs-xs:.8125rem; --fs-sm:.875rem; --fs-md:.9375rem;
+    --fs-lg:1.0625rem; --fs-xl:1.25rem;
   }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.55 var(--sans);
+  body { margin:0; background:var(--bg); color:var(--fg); font:var(--fs-md)/1.6 var(--sans);
          -webkit-font-smoothing:antialiased; }
 
   /* ---------------- header / chips ---------------- */
   header { display:flex; gap:10px; align-items:center; padding:0 14px; height:46px;
            border-bottom:1px solid var(--line); background:var(--panel);
            position:sticky; top:0; z-index:30; }
-  .brand { font-size:12.5px; font-weight:700; letter-spacing:.14em; text-transform:uppercase;
+  .brand { font-size:var(--fs-xs); font-weight:700; letter-spacing:.14em; text-transform:uppercase;
            display:flex; align-items:center; gap:8px; margin-right:6px; }
   .brand .mark { width:9px; height:9px; border-radius:2px; background:var(--acc);
                  box-shadow:0 0 10px var(--acc); transform:rotate(45deg); }
   header .spacer { flex:1; }
-  h1 { font-size:15px; margin:0; }
-  .chip { padding:3px 11px; border-radius:999px; border:1px solid var(--line2); font-size:12px;
+  h1 { font-size:var(--fs-lg); margin:0; }
+  .chip { padding:3px 11px; border-radius:999px; border:1px solid var(--line2); font-size:var(--fs-xs);
           color:var(--dim); font-family:var(--mono); background:var(--inset); white-space:nowrap;
           display:inline-flex; align-items:center; gap:5px; }
   .chip.attn { color:var(--warn); border-color:#e3b34166; background:#e3b34114; }
+  .chip.brk { color:var(--err); border-color:#f8514966; background:#f8514914; cursor:pointer; }
+  .chip.brk .w { color:var(--wait); }
 
   /* ---------------- controls ---------------- */
-  button, input, textarea, select { font:12.5px var(--sans); background:var(--inset); color:var(--fg);
+  button, input, textarea, select { font:var(--fs-sm) var(--sans); background:var(--inset); color:var(--fg);
     border:1px solid var(--line2); border-radius:7px; padding:6px 12px; }
   button { cursor:pointer; transition:border-color .12s, background .12s, transform .06s; }
   button:hover { border-color:var(--acc); } button:active { transform:translateY(1px); }
@@ -43,7 +53,7 @@
   button.ok:hover { background:#3fb9501f; border-color:var(--ok); }
   button.danger { border-color:#f8514977; color:var(--err); }
   button.danger:hover { background:#f8514914; border-color:var(--err); }
-  textarea { width:100%; min-height:64px; font:12px/1.5 var(--mono); }
+  textarea { width:100%; min-height:64px; font:var(--fs-sm)/1.5 var(--mono); }
   .tabbtn.on { border-color:var(--acc); color:var(--acc); }
   #log, #detail, #tools .trow, #files, .chip { font-family:var(--mono); }
 
@@ -51,7 +61,7 @@
   #layout { padding:10px 14px 14px; }
   .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px;
            padding:11px 13px; box-shadow:0 2px 8px #00000044; margin-bottom:10px; }
-  .ptitle { font-size:11px; font-weight:700; letter-spacing:.09em; text-transform:uppercase;
+  .ptitle { font-size:var(--fs-xs); font-weight:700; letter-spacing:.09em; text-transform:uppercase;
             color:var(--dim); display:flex; align-items:center; gap:8px; margin-bottom:7px; }
   .ptitle .right { margin-left:auto; font-weight:400; letter-spacing:0; text-transform:none; }
   .rail3 { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr) minmax(0,1fr); gap:10px; }
@@ -63,7 +73,7 @@
   details.dev[open] summary { margin-bottom:8px; }
 
   /* ---------------- canvas ---------------- */
-  #viewport { position:relative; height:calc(100vh - 330px); min-height:400px;
+  #viewport { position:relative; height:calc(100vh - 350px); min-height:400px;
               border:1px solid var(--line); border-radius:10px; overflow:hidden;
               background:radial-gradient(circle, #1b2430 1px, transparent 1px) 0 0/26px 26px, #0a0e13;
               cursor:grab; margin-bottom:10px; box-shadow:0 2px 8px #00000044; }
@@ -72,8 +82,11 @@
 
   /* ---------------- DAG nodes ---------------- */
   .node rect { fill:var(--panel2); stroke:#8b949e; stroke-width:1.4; rx:8; }
-  .node text { fill:var(--fg); font-size:11px; pointer-events:none; font-family:var(--sans); }
-  .node .sub { fill:var(--dim); font-size:9.5px; }
+  /* DAG text: px on purpose — node-box geometry in the script is fixed units
+     (shortcut: canvas fit/zoom is the size control here, not the font setting),
+     keep these in step with W/H when changing them. */
+  .node text { fill:var(--fg); font-size:13px; pointer-events:none; font-family:var(--sans); }
+  .node .sub { fill:var(--dim); font-size:12px; }
   .node { cursor:pointer; }
   .node.RUNNING rect { stroke:var(--acc); stroke-width:2; animation:pulse 1.4s infinite; }
   .node.DONE rect { stroke:var(--ok); } .node.PENDING rect { stroke:#8b949e; }
@@ -91,19 +104,19 @@
   @keyframes dashin { to { stroke-dashoffset:0; } }
   .agent { pointer-events:none; }
   .agent circle { fill:var(--bg); stroke-width:2.2; }
-  .agent text { fill:var(--fg); font-size:10px; font-weight:bold; }
-  .agent .ph { font-size:9px; fill:var(--dim); }
-  .agent.needhelp .q { fill:var(--warn); font-size:15px; font-weight:bold; }
+  .agent text { fill:var(--fg); font-size:12px; font-weight:bold; }
+  .agent .ph { font-size:11px; fill:var(--dim); }
+  .agent.needhelp .q { fill:var(--warn); font-size:17px; font-weight:bold; }
   .trail { fill:none; stroke-width:2.4; pointer-events:none; opacity:.55; }
   .node .card { fill:var(--panel2); stroke:var(--line2); stroke-width:1.2; filter:drop-shadow(0 3px 6px #0007); rx:10; }
   .node:hover .card { stroke:var(--acc); }
   .node .rail { rx:3; }
   .node .port { fill:var(--bg); stroke:#6e7c8e; stroke-width:1.6; }
-  .node .icon { font-size:19px; }
-  .node .t1 { fill:var(--fg); font-size:11.5px; font-weight:650; }
-  .node .t2 { fill:var(--fg); font-size:11px; opacity:.85; }
+  .node .icon { font-size:22px; }
+  .node .t1 { fill:var(--fg); font-size:13px; font-weight:650; }
+  .node .t2 { fill:var(--fg); font-size:13px; opacity:.85; }
   .node .bdg circle { fill:var(--warn); }
-  .node .bdg text { fill:#111; font-size:11px; font-weight:bold; }
+  .node .bdg text { fill:#111; font-size:12px; font-weight:bold; }
   .node.DONE .rail { fill:var(--ok); } .node.DONE .port.out { fill:var(--ok); stroke:var(--ok); }
   .node.RUNNING .rail { fill:var(--acc); animation:railpulse 1.4s infinite; }
   .node.WAITING .rail { fill:var(--wait); }
@@ -111,6 +124,18 @@
   .node.FAILED .rail, .node.BLOCKED .rail { fill:var(--err); }
   .node.ESCALATED .rail { fill:var(--violet); }
   .node.PENDING .rail { fill:#6e7c8e; }
+  /* breaks and waiting nodes pop out of the canvas: tinted card + badge */
+  .node.FAILED .card, .node.BLOCKED .card { fill:#f8514916; }
+  .node.ESCALATED .card { fill:#bc4cf016; }
+  .node.WAITING .card { fill:#d2992214; }
+  .node .bdg.brk circle { fill:var(--err); }
+  .node.ESCALATED .bdg.brk circle { fill:var(--violet); }
+  .node .bdg.brk text { fill:#fff; }
+  .node .glyph { font-size:12px; }
+  .node.FAILED .glyph, .node.BLOCKED .glyph { fill:var(--err); }
+  .node.ESCALATED .glyph { fill:var(--violet); }
+  .node.WAITING .glyph, .node.PENDING .glyph { fill:var(--wait); }
+  .edge.dead { stroke:var(--err); stroke-dasharray:6 5; opacity:.85; }
   .node.RUNNING .card { stroke:var(--acc); }
   .node.needsApproval .card { animation:flash 1s infinite; }
   .node.needsApproval .bdg { animation:bob 1s infinite; }
@@ -125,7 +150,7 @@
   #tabbar { display:flex; gap:4px; align-items:stretch; padding:0 14px; background:var(--panel);
             border-bottom:1px solid var(--line); position:sticky; top:46px; z-index:25; }
   .tab { display:inline-flex; align-items:center; gap:2px; border:1px solid transparent; border-bottom:none; background:transparent; color:var(--dim);
-         border-radius:8px 8px 0 0; padding:8px 13px 7px; font-size:12.5px; max-width:320px;
+         border-radius:8px 8px 0 0; padding:8px 13px 7px; font-size:var(--fs-sm); max-width:320px;
          overflow:hidden; white-space:nowrap; cursor:pointer; }
   .tab:hover { color:var(--fg); background:var(--panel2); }
   .tab.on { color:var(--fg); background:var(--bg); border-color:var(--line); position:relative; margin-bottom:-1px; padding-bottom:8px; }
@@ -133,25 +158,25 @@
   .tab .tdot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; flex-shrink:0; }
   .tab .tdel { margin-left:10px; padding:0 6px; border-radius:6px; color:var(--err); opacity:.65; font-weight:bold; flex-shrink:0; }
   .tab .tdel:hover { opacity:1; background:#f8514926; }
-  .tab.plus { color:var(--acc); font-size:15px; padding:2px 12px; align-self:center; }
+  .tab.plus { color:var(--acc); font-size:var(--fs-lg); padding:2px 12px; align-self:center; }
   .dot.on { background:var(--ok); } .dot.off { background:#555; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; }
 
   /* ---------------- log / inspector / tools / files ---------------- */
-  #log { height:128px; overflow:auto; font-size:11.5px; background:var(--inset);
+  #log { height:150px; overflow:auto; font-size:var(--fs-xs); background:var(--inset);
          border:1px solid var(--line); border-radius:7px; padding:6px 8px; }
   #log div { padding:1px 4px; border-radius:4px; }
   #log .warn { color:var(--warn); } #log .error { color:var(--err); }
-  #detail { white-space:pre-wrap; font-size:11.5px; color:var(--dim); max-height:280px; overflow:auto; }
+  #detail { white-space:pre-wrap; font-size:var(--fs-xs); color:var(--dim); max-height:320px; overflow:auto; }
   .agrow { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
   .acard { border:1px solid var(--line); border-radius:7px; padding:6px 11px; min-width:150px; background:var(--inset); }
-  #tools .trow { display:flex; gap:8px; align-items:baseline; padding:5px 0; border-bottom:1px solid var(--line); font-size:12px; }
+  #tools .trow { display:flex; gap:8px; align-items:baseline; padding:5px 0; border-bottom:1px solid var(--line); font-size:var(--fs-sm); }
   #tools .trow:last-child { border-bottom:none; }
   #tools .tname { color:var(--fg); font-weight:600; }
-  #tools .tmeta { color:var(--dim); font-size:11px; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #tools .tag { font-size:10px; padding:1px 7px; border-radius:999px; border:1px solid var(--line2); color:var(--dim); flex-shrink:0; }
+  #tools .tmeta { color:var(--dim); font-size:var(--fs-xs); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #tools .tag { font-size:var(--fs-2xs); padding:1px 7px; border-radius:999px; border:1px solid var(--line2); color:var(--dim); flex-shrink:0; }
   #tools .tag.dyn { color:var(--violet); border-color:#bc4cf066; }
-  label.f { display:block; margin-top:8px; font-size:11px; color:var(--mut); }
+  label.f { display:block; margin-top:8px; font-size:var(--fs-xs); color:var(--mut); }
   label.f input, label.f textarea { margin-top:3px; }
   #files { max-height:120px; overflow:auto; margin-top:6px; display:flex; gap:6px; flex-wrap:wrap; }
 
@@ -166,7 +191,7 @@
             flex-direction:column; gap:8px; pointer-events:none; max-width:min(420px,92vw); }
   .toast { pointer-events:auto; display:flex; gap:9px; align-items:flex-start;
            background:var(--panel); border:1px solid var(--line2); border-left:3px solid var(--acc);
-           border-radius:9px; padding:9px 12px; font-size:12.5px; color:var(--fg);
+           border-radius:9px; padding:9px 12px; font-size:var(--fs-sm); color:var(--fg);
            box-shadow:0 8px 24px #0008; animation:toastin .25s ease; }
   .toast.ok { border-left-color:var(--ok); }
   .toast.warn { border-left-color:var(--warn); }
@@ -178,7 +203,7 @@
 
   /* ---------------- new-run FAB ---------------- */
   #fab { position:fixed; right:18px; bottom:18px; z-index:40; border-radius:999px;
-         padding:13px 20px; font-size:14px; font-weight:700; background:var(--acc);
+         padding:13px 20px; font-size:var(--fs-md); font-weight:700; background:var(--acc);
          border-color:var(--acc); color:#0b1524; box-shadow:0 8px 24px #5a9bff55; }
   #fab:hover { background:#6ba6ff; border-color:#6ba6ff; }
   #toasts:not(:empty) ~ #fab { bottom:18px; }
@@ -187,8 +212,8 @@
   .setrow { display:flex; align-items:center; gap:10px; justify-content:space-between;
             padding:9px 2px; border-bottom:1px solid var(--line); }
   .setrow:last-child { border-bottom:none; }
-  .setrow .slabel { color:var(--fg); font-size:12.5px; }
-  .setrow .shint { color:var(--dim); font-size:11px; margin-top:1px; }
+  .setrow .slabel { color:var(--fg); font-size:var(--fs-sm); }
+  .setrow .shint { color:var(--dim); font-size:var(--fs-xs); margin-top:1px; }
   .setrow select, .setrow input[type=number] { min-width:110px; }
   .switch { position:relative; width:38px; height:20px; flex-shrink:0; }
   .switch input { opacity:0; width:0; height:0; }
@@ -198,7 +223,7 @@
                           background:var(--dim); top:2px; left:3px; transition:.15s; }
   .switch input:checked + .track { background:var(--acc); border-color:var(--acc); }
   .switch input:checked + .track:before { transform:translateX(17px); background:#0b1524; }
-  .setsec { margin:14px 0 4px; font-size:11px; font-weight:700; letter-spacing:.09em;
+  .setsec { margin:14px 0 4px; font-size:var(--fs-xs); font-weight:700; letter-spacing:.09em;
             text-transform:uppercase; color:var(--dim); }
 
   /* ---------------- light theme ---------------- */
@@ -212,6 +237,10 @@
   body[data-theme="light"] .node text { fill:var(--fg); }
   body[data-theme="light"] .edge { stroke:#a8b4c2; }
   body[data-theme="light"] .node .card { fill:var(--panel2); filter:drop-shadow(0 3px 5px #0002); }
+  body[data-theme="light"] .node.FAILED .card, body[data-theme="light"] .node.BLOCKED .card { fill:#dc262612; }
+  body[data-theme="light"] .node.ESCALATED .card { fill:#9333ea12; }
+  body[data-theme="light"] .node.WAITING .card { fill:#b4530912; }
+  body[data-theme="light"] .edge.dead { stroke:var(--err); }
   body[data-theme="light"] .outnode .card { fill:#e7f6ec; }
   body[data-theme="light"] .panel { box-shadow:0 2px 8px #00101818; }
   body[data-theme="light"] #log { background:var(--inset); }
@@ -226,11 +255,10 @@
 
   /* ---------------- compact / mobile ---------------- */
   @media (max-width:760px){
-    body { font-size:14px; }
     header { flex-wrap:wrap; height:auto; padding:6px 10px; row-gap:6px; }
     #tabbar { top:0; position:static; }
     .tab { max-width:200px; }
-    #viewport { height:calc(100vh - 420px); min-height:300px; }
+    #viewport { height:calc(100vh - 440px); min-height:300px; }
     #fab { right:12px; bottom:12px; padding:11px 16px; }
   }
 </style>
@@ -239,6 +267,7 @@
 <header>
   <span class="brand"><span class="mark"></span>Agent Harness</span>
   <span class="chip" id="health">…</span>
+  <span class="chip brk" id="brk" title="breaks (failed / blocked / escalated) and waiting nodes — click to jump between them"></span>
   <span class="chip" id="attention"></span>
   <span class="chip" id="agentcount"></span>
   <span class="chip" id="metrics" title="task success · avg latency · delegation depth · first-pass"></span>
@@ -268,7 +297,7 @@
         <label class="f">description<input id="sk_desc" placeholder="count the lines of a workspace file"></label>
         <label class="f">required args (comma-separated)<input id="sk_args" placeholder="path" spellcheck="false"></label>
         <label class="f">shell template — {arg} placeholders<textarea id="sk_cmd" placeholder="wc -l < {path}" spellcheck="false" style="min-height:44px"></textarea></label>
-        <div style="margin-top:8px;font-size:11px;color:var(--mut)">New skills land <i>unvetted</i>: first use shows a human an approval card.</div>
+        <div style="margin-top:8px;font-size:var(--fs-xs);color:var(--mut)">New skills land <i>unvetted</i>: first use shows a human an approval card.</div>
         <div class="row" style="margin-top:8px">
           <button class="ok" onclick="createSkill()">register skill</button>
           <span class="chip" id="skillhint"></span>
@@ -296,7 +325,7 @@
 let RUN=null, ALL={}, AGENTS={}, WS=null;      // ALL: run_id -> {intent,created,nodes,stats,active,pending:Set}
 let FOREST={};                                  // run_id -> {pos:{nid:{x,y}}, yOff, h}  (set by draw)
 const SEEN=new Set(), POSPREV={}, AGPOS={}, ANIM={};
-let view={x:40,y:30,k:1}; const W=228,H=64,CW=320,RH=88;
+let view={x:40,y:30,k:1}; const W=256,H=76,CW=352,RH=100;  // node-box geometry (px) — keep in step with the .node font sizes
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
@@ -313,8 +342,12 @@ function toast(msg,kind='info',ms=4200){
 }
 
 // ---------- settings (persisted in localStorage) ----------
-const SETDEF={theme:'dark',font:13,anim:true,devOpen:false,autoFit:true};
-const UI={...SETDEF,...(JSON.parse(localStorage.getItem('harness_ui')||'{}'))};
+// v:2 = the rem type scale: font is now the ROOT size (12–22px) that scales the
+// whole UI, not a body px size (v1 was 10–18px) — stale v1 values are discarded.
+const SETDEF={theme:'dark',font:16,anim:true,devOpen:false,autoFit:true,v:2};
+const savedUI=JSON.parse(localStorage.getItem('harness_ui')||'{}');
+const UI={...SETDEF,...savedUI};
+if(savedUI.v!==SETDEF.v) UI.font=SETDEF.font;
 function saveUI(patch){
   Object.assign(UI,patch);
   localStorage.setItem('harness_ui',JSON.stringify(UI));
@@ -322,7 +355,7 @@ function saveUI(patch){
 }
 function applyUI(){
   document.body.dataset.theme=UI.theme;
-  document.body.style.fontSize=UI.font+'px';
+  document.documentElement.style.fontSize=UI.font+'px';   // rem scale base
   document.body.classList.toggle('no-anim',!UI.anim);
   const dev=document.querySelector('details.dev'); if(dev) dev.open=!!UI.devOpen;
 }
@@ -334,7 +367,8 @@ const api=async(m,p,b)=>{const r=await fetch(p,{method:m,headers:{'content-type'
 // ---------- boot / ws ----------
 async function boot(){
   applyUI();
-  const h=await api('GET','/health'); $('health').textContent=`core ✓ · ollama ${h.ollama?'✓':'✗'} · ${h.agents} agents`;
+  const h=await api('GET','/health'); const lm=h.llm||{};
+  $('health').textContent=`core ✓ · ${lm.provider||'ollama'} ${h.llm_ok?'✓':'✗'}${lm.model?' '+lm.model:''} · ${h.agents} agents`;
   try{ POLICY=await api('GET','/policy'); }catch(e){}
   await refreshRuns(); ws(); loadFiles(); loadTools(); requestAnimationFrame(tick);
 }
@@ -383,16 +417,17 @@ function drawTabs(){
   // memoized: WS state messages arrive per-node-transition; skip identical re-renders
   const key=RUN+'|'+Object.entries(ALL).map(([rid,r])=>{
     const nodes=Object.values(r.nodes||{});
-    return rid+nodes.length+nodes.filter(n=>n.state==='DONE').length+
+    return rid+nodes.length+nodes.filter(n=>n.state==='DONE').length+nodes.filter(isBreak).length+
            (r.pending||new Set()).size+(r.active?1:0)+(r.phase==='planning'?1:0)+(r.plan_ready?1:0);
   }).join('|');
   if(key===TABS_KEY)return; TABS_KEY=key;
   $('tabs').innerHTML=Object.entries(ALL).sort((a,b)=>(b[1].created||0)-(a[1].created||0)).map(([rid,r])=>{
     const nodes=Object.values(r.nodes||{}), total=nodes.length, done=nodes.filter(n=>n.state==='DONE').length;
+    const brk=nodes.filter(isBreak).length;
     const pend=(r.pending||new Set()).size, esc_=nodes.filter(n=>n.state==='ESCALATED').length;
-    const color=r.plan_ready?'#e3b341':r.phase==='planning'?'#8b949e':pend+esc_?'#e3b341':r.active?'#58a6ff':(done===total&&total?'#3fb950':'#8b949e');
+    const color=r.plan_ready?'#e3b341':r.phase==='planning'?'#8b949e':brk?'#f85149':pend+esc_?'#e3b341':r.active?'#58a6ff':(done===total&&total?'#3fb950':'#8b949e');
     return `<span class="tab ${rid===RUN?'on':''}" title="${esc(r.intent||'')}">
-      <span class="tlabel" onclick="selRun('${rid}')"><span class="tdot" style="background:${color}"></span>${r.phase==='planning'?'📋 ':''}${esc(rid)} · ${esc((r.intent||'').slice(0,26))} · ${done}/${total}${r.active||r.phase==='planning'?'':' ✓'}</span>
+      <span class="tlabel" onclick="selRun('${rid}')"><span class="tdot" style="background:${color}"></span>${r.phase==='planning'?'📋 ':''}${esc(rid)} · ${esc((r.intent||'').slice(0,26))} · ${done}/${total}${brk?` · <b style="color:#f85149">⛔${brk}</b>`:''}${r.active||r.phase==='planning'?'':' ✓'}</span>
       <span class="tdel" title="delete run" onclick="delRun('${rid}')">✕</span></span>`;
   }).join('');
 }
@@ -413,12 +448,12 @@ function planBar(){
   const pr=r.prompts||{}, pa=r.params||{};
   const cfHtml=`
     <details style="margin-top:8px"><summary style="cursor:pointer;color:var(--dim)">⚙ prompts &amp; parameters (advanced)</summary>
-    <div style="margin-top:6px;color:var(--dim);font-size:11.5px">blank = built-in default · applies to everything decomposed/written after saving</div>
-    <div style="margin-top:4px;color:var(--dim);font-size:11px">decompose prompt</div>
+    <div style="margin-top:6px;color:var(--dim);font-size:var(--fs-xs)">blank = built-in default · applies to everything decomposed/written after saving</div>
+    <div style="margin-top:4px;color:var(--dim);font-size:var(--fs-xs)">decompose prompt</div>
     <textarea id="p_decompose" placeholder="default (built-in)" style="min-height:40px">${esc(pr.decompose||'')}</textarea>
-    <div style="margin-top:4px;color:var(--dim);font-size:11px">synthesize prompt</div>
+    <div style="margin-top:4px;color:var(--dim);font-size:var(--fs-xs)">synthesize prompt</div>
     <textarea id="p_synthesize" placeholder="default (built-in)" style="min-height:40px">${esc(pr.synthesize||'')}</textarea>
-    <div style="margin-top:4px;color:var(--dim);font-size:11px">judge prompt</div>
+    <div style="margin-top:4px;color:var(--dim);font-size:var(--fs-xs)">judge prompt</div>
     <textarea id="p_judge" placeholder="default (built-in)" style="min-height:40px">${esc(pr.judge||'')}</textarea>
     <div class="row" style="margin-top:6px">
       <input id="pm_model" placeholder="default (env MODEL)" value="${esc(pa.model||'')}" title="model" style="min-width:150px">
@@ -435,7 +470,7 @@ function planBar(){
     <span class="chip">${r.plan_ready?`plan ready · ${n} nodes`:`decomposing… ${n} nodes so far`}</span>
     ${gated?`<span class="chip" title="these branches plan further once their searches return results">${gated} branch${gated===1?'':'es'} refine after results</span>`:''}
     ${(r.warnings||[]).length?`<span class="chip attn" title="${esc(r.warnings.join('\n'))}">⚠ ${r.warnings.length} warning${r.warnings.length===1?'':'s'} — hover</span>`:''}
-    <div style="margin-top:8px;color:var(--dim);font-size:12px;line-height:1.6">
+    <div style="margin-top:8px;color:var(--dim);font-size:var(--fs-sm);line-height:1.6">
       The agents broke your request into atomic steps (the tree below). Review it:
       add constraints or instructions (e.g. <i>ignore methodology</i>, <i>discuss cost</i>),
       <b>＋ add branches</b> (top-level or click a node → <b>add a branch here</b>) — nodes you add are
@@ -503,8 +538,8 @@ async function editIntent(rid,nid){
     clickNode(nid);
   });
 }
-function editArgs(rid,nid){
-  const n=(ALL[rid].nodes||{})[nid]||{};
+async function editArgs(rid,nid){
+  const n=(await fetchNode(rid,nid))||{};
   $('modalbody').innerHTML=`<b>⚙ args — ${esc(nid)} <span style="color:var(--dim)">${esc(n.tool||'')}</span></b>
     <textarea id="argedit" style="min-height:220px;margin-top:6px">${esc(JSON.stringify(n.args||{},null,2))}</textarea>
     <div class="row" style="margin-top:8px"><button id="argsave" style="border-color:#58a6ff;color:#58a6ff;padding:6px 16px">save args</button><button onclick="$('modal').style.display='none'">cancel</button></div>`;
@@ -560,7 +595,7 @@ async function createSkill(){
 let FILESDIR='', FILES_SIG='';
 function filesMaybeRefresh(nodes){
   // auto-refresh only when a node produced new output — not on every state tick
-  const produced=Object.values(nodes||{}).filter(n=>n.result!=null).length;
+  const produced=Object.values(nodes||{}).filter(n=>n.has_result).length;
   const sig=RUN+':'+produced;
   if(sig!==FILES_SIG){ FILES_SIG=sig; loadFiles(); }
 }
@@ -632,13 +667,13 @@ function draw(){
   // Key covers node set, states, attempts, results, hints, pending approvals and run.
   const nodes=r?r.nodes||{}:{};
   const key=(RUN||'')+'|'+Object.keys(nodes).length+'|'+
-    Object.values(nodes).map(n=>n.state+(n.attempts||0)+(n.result!=null?1:0)+(n.hint?'!':'')).join('.')+
+    Object.values(nodes).map(n=>n.state+(n.attempts||0)+(n.has_result?1:0)+(n.hint?'!':'')).join('.')+
     '|'+[...((r&&r.pending)||[])].sort().join(',');
   if(key===DRAW_KEY)return;
   DRAW_KEY=key;
   let html=''; FOREST={};
   if(!r){
-    html=`<text x="40" y="60" fill="#8b949e" font-size="14">no runs — hit ＋ to let the AI build one</text>`;
+    html=`<text x="40" y="60" fill="#8b949e" font-size="16">no runs — hit ＋ to let the AI build one</text>`;
   } else {
     const {pos}=layoutRun(r); FOREST[RUN]={pos,yOff:0};
     for(const n of Object.values(r.nodes||{})){
@@ -650,37 +685,39 @@ function draw(){
         const yy1=p1.y+H*(0.22+0.56*((i+1)/(deps.length+1)));
         const mx=Math.max(60,Math.abs(x1-x0)/2);
         const ekey=`${d}>${n.id}`, born=!SEEN.has(ekey); SEEN.add(ekey);
-        html+=`<path class="edge ${r.nodes[d].state==='DONE'?'done':''} ${born?'born':''}" d="M${x0},${yy0} C${x0+mx},${yy0} ${x1-mx},${yy1} ${x1},${yy1}"/>`;
+        html+=`<path class="edge ${r.nodes[d].state==='DONE'?'done':''} ${isBreak(r.nodes[d])?'dead':''} ${born?'born':''}" d="M${x0},${yy0} C${x0+mx},${yy0} ${x1-mx},${yy1} ${x1},${yy1}"/>`;
       });
     }
     for(const n of Object.values(r.nodes||{})){
       const p=pos[n.id]; if(!p)continue;
       const need=(r.pending||new Set()).has(n.id);
+      const brk=isBreak(n), waiting=isWait(n,r);
+      const glyph=brk?(n.state==='ESCALATED'?'⚠':'⛔'):waiting?'⏳':'';
       const key=n.id, born=!SEEN.has(key); SEEN.add(key);
       const [t1,t2]=clampTitle(n.intent);
       html+=`<g class="node ${n.state} ${need?'needsApproval':''}" data-nid="${esc(n.id)}" transform="translate(${p.x},${p.y})"><g class="nw ${born?'born':''}">
         <rect class="card" width="${W}" height="${H}"/>
         <rect class="rail" x="0" y="0" width="6" height="${H}"/>
         <circle class="port in" cx="0" cy="${H/2}" r="5"/><circle class="port out" cx="${W}" cy="${H/2}" r="5"/>
-        <text class="icon" x="22" y="${H/2+7}">${ICON(n)}</text>
-        <text class="t1" x="54" y="24">${esc(t1)}</text>
-        <text class="t2" x="54" y="38">${esc(t2)}</text>
-        <text class="sub" x="54" y="54">${esc(n.tool||'abstract')} · ${n.state}${n.attempts>1?' ×'+n.attempts:''}${n.hint?' — ⚠ '+esc(n.hint.slice(0,16)):''}</text>
-        ${need?`<g class="bdg"><circle cx="${W-16}" cy="6" r="10"/><text x="${W-16}" y="10" text-anchor="middle">!</text></g>`:''}
-        ${n.result!=null?`<circle class="resdot" cx="${W-16}" cy="${need?26:6}" r="4" title="has output"/>`:''}
+        <text class="icon" x="24" y="${H/2+7}">${ICON(n)}</text>
+        <text class="t1" x="56" y="26">${esc(t1)}</text>
+        <text class="t2" x="56" y="45">${esc(t2)}</text>
+        <text class="sub" x="56" y="64">${esc(n.tool||'abstract')} · ${glyph?`<tspan class="glyph">${glyph}</tspan> `:''}${n.state}${n.attempts>1?' ×'+n.attempts:''}${n.hint?' — ⚠ '+esc(n.hint.slice(0,16)):''}</text>
+        ${need||brk?`<g class="bdg ${brk&&!need?'brk':''}"><circle cx="${W-16}" cy="6" r="10"/><text x="${W-16}" y="11" text-anchor="middle">!</text></g>`:''}
+        ${n.has_result?`<circle class="resdot" cx="${W-16}" cy="${need||brk?26:6}" r="4" title="has output"/>`:''}
       </g></g>`;
     }
     // virtual RESULTS sink: the run's outputs as a first-class node on the DAG
-    const produced=Object.values(r.nodes||{}).filter(n=>n.result!=null);
+    const produced=Object.values(r.nodes||{}).filter(n=>n.has_result);
     const xs=Object.values(pos).map(p=>p.x);
     if(produced.length&&xs.length){
       const consumed=new Set(Object.values(r.nodes).flatMap(n=>[n.parent,...(n.deps||[])].filter(Boolean)));
-      const sinks=Object.values(r.nodes).filter(n=>!consumed.has(n.id)&&n.result!=null);
+      const sinks=Object.values(r.nodes).filter(n=>!consumed.has(n.id)&&n.has_result);
       const ox=Math.max(...xs)+CW;
       const oys=sinks.map(n=>pos[n.id].y);
       const oy=oys.length?(Math.min(...oys)+Math.max(...oys))/2:0;
       FOREST[RUN].pos['$output']={x:ox,y:oy};
-      const headAns=!!(r.nodes['root']&&r.nodes['root'].result&&r.nodes['root'].result.text);
+      const headAns=((r.nodes['root']||{}).result_chars||0)>0;
       for(const s of sinks.filter(s=>s.id!=='root')){   // head wire would span the whole canvas
         const x0=pos[s.id].x+W,yy0=pos[s.id].y+H/2,mx=Math.max(60,(ox-x0)/2);
         html+=`<path class="edge done" d="M${x0},${yy0} C${x0+mx},${yy0} ${ox-mx},${oy+H/2} ${ox},${oy+H/2}"/>`;
@@ -689,9 +726,9 @@ function draw(){
         <rect class="card" width="${W}" height="${H}"/>
         <rect class="rail" x="0" y="0" width="6" height="${H}" style="fill:#3fb950"/>
         <circle class="port in" cx="0" cy="${H/2}" r="5"/>
-        <text class="icon" x="22" y="${H/2+7}">📄</text>
-        <text class="t1" x="54" y="24">RESULTS</text>
-        <text class="sub" x="54" y="44">${headAns?'the head (leftmost) node holds the answer — click to read':`${produced.length} node${produced.length===1?'':'s'} produced output — click to read`}</text>
+        <text class="icon" x="24" y="${H/2+7}">📄</text>
+        <text class="t1" x="56" y="32">RESULTS</text>
+        <text class="sub" x="56" y="56">${headAns?'the head (leftmost) node holds the answer — click to read':`${produced.length} node${produced.length===1?'':'s'} produced output — click to read`}</text>
       </g></g>`;
     }
   }
@@ -772,6 +809,72 @@ async function _attention(){
   $('attention').style.cursor=total?'pointer':'default';
   $('attention').onclick=pending.length?()=>openApproval(pending[0])
     :planReady.length?()=>selRun(planReady[0][0])&&fit() :null;
+  problemsChip();
+}
+
+// ---------- breaks & waiting: identify, explain, jump ----------
+function isBreak(n){ return n.state==='FAILED'||n.state==='BLOCKED'||n.state==='ESCALATED'; }
+function isWait(n,r){ return n.state==='WAITING'||(n.state==='PENDING'&&r.phase!=='planning'); }
+function problemNodes(){
+  // breaks first (they need fixing), then waiting — across every run
+  const out=[];
+  for(const [rid,r] of Object.entries(ALL))
+    for(const n of Object.values(r.nodes||{})){
+      if(isBreak(n)) out.push({rid,nid:n.id,state:n.state,brk:1});
+      else if(isWait(n,r)) out.push({rid,nid:n.id,state:n.state,brk:0});
+    }
+  return out.sort((a,b)=>b.brk-a.brk);
+}
+function whyText(r,n){
+  // why this node is broken / waiting — the first thing to read when debugging
+  const nodes=r.nodes||{};
+  const kids=Object.values(nodes).filter(x=>x.parent===n.id);
+  if(n.state==='WAITING'&&kids.length){
+    const open=kids.filter(x=>x.state!=='DONE');
+    return open.length?`decomposed — waiting on ${open.length}/${kids.length} children: `
+      +open.slice(0,3).map(x=>`${x.id} ${x.state}`).join(', '):'children settled — will be claimed';
+  }
+  if(n.state==='WAITING'||n.state==='PENDING'){
+    const bad=(n.deps||[]).map(d=>nodes[d]).filter(x=>x&&x.state!=='DONE');
+    if(bad.length) return `waiting on ${bad.length} dep${bad.length>1?'s':''}: `
+      +bad.slice(0,3).map(x=>`${x.id} ${x.state}`).join(', ');
+    return r.phase==='planning'?'held — runs after you approve the plan':'ready to run — will be claimed shortly';
+  }
+  if(n.state==='BLOCKED'){
+    const bad=(n.deps||[]).map(d=>nodes[d]).filter(x=>x&&isBreak(x));
+    return 'downstream of a break'+(bad.length?': '+bad.map(x=>`${x.id} ${x.state}`).join(', '):'');
+  }
+  if(isBreak(n)){
+    const blocked=Object.values(nodes).filter(x=>(x.deps||[]).includes(n.id)&&x.state==='BLOCKED');
+    return blocked.length?`breaking ${blocked.length} downstream node${blocked.length>1?'s':''}: `
+      +blocked.slice(0,3).map(x=>x.id).join(', '):'';
+  }
+  return '';
+}
+let BRK_I=0;
+function jumpProblem(){
+  const ps=problemNodes(); if(!ps.length){ BRK_I=0; return; }
+  const p=ps[BRK_I++%ps.length];
+  $('brk').title=`${p.nid} (${p.state}) — click for the next one`;
+  (async()=>{
+    if(p.rid!==RUN) await selRun(p.rid);
+    focusNode(p.nid); clickNode(p.nid);
+  })();
+}
+function focusNode(nid){
+  const p=(FOREST[RUN]||{}).pos&&FOREST[RUN].pos[nid]; if(!p)return;
+  view.x=vp.clientWidth/2-(p.x+W/2)*view.k; view.y=vp.clientHeight/2-(p.y+H/2)*view.k; applyView();
+}
+function problemsChip(){
+  const ps=problemNodes(), box=$('brk'); if(!box)return;
+  const brk=ps.filter(p=>p.brk).length, wait=ps.length-brk;
+  box.innerHTML=[brk?`⛔ ${brk} break${brk===1?'':'s'}`:'',
+                 wait?`<span class="w">⏳ ${wait} waiting</span>`:''].filter(Boolean).join(' · ')
+                ||'⛔ 0 breaks · <span class="w">⏳ 0 waiting</span>';
+  box.className='chip'+(brk?' brk':'');
+  box.style.cursor=ps.length?'pointer':'default';
+  box.onclick=ps.length?jumpProblem:null;
+  if(BRK_I>=ps.length) BRK_I=0;
 }
 
 // ---------- pan / zoom ----------
@@ -812,7 +915,7 @@ function renderResult(v){
 }
 function showHelp(){
   $('modalbody').innerHTML=`<b>how the harness works</b>
-  <div style="margin-top:6px;color:var(--dim);font-size:12px;line-height:1.6">
+  <div style="margin-top:6px;color:var(--dim);font-size:var(--fs-sm);line-height:1.6">
   <b style="color:var(--fg)">1 · Ask.</b> Hit ＋, type one sentence —
   <i>tell me about…</i>, <i>write a research paper on…</i>, <i>add tests to…</i>.<br>
   <b style="color:var(--fg)">2 · Approve the plan.</b> Agents decompose your request into atomic steps
@@ -824,6 +927,10 @@ function showHelp(){
   climbs until the <b>head node holds the final answer</b>. Rail colors: <span style="color:#58a6ff">blue</span> running ·
   <span style="color:#3fb950">green</span> done · <span style="color:#d29922">amber</span> waiting ·
   <span style="color:#f85149">red</span> failed · <span style="color:#bc4cf0">purple</span> needs a decision.<br>
+  <b style="color:var(--fg)">Breaks &amp; waiting</b> — broken nodes (failed/blocked/escalated) get a ⛔/⚠ badge and a
+  tinted card, and their downstream wires turn red-dashed; waiting nodes show ⏳. The <b>⛔ · ⏳</b> chip in the
+  header counts them across all runs and click-jumps through them one by one; the node inspector's
+  <b>why</b> row says what each one is waiting on or breaking.<br>
   <b style="color:var(--fg)">4 · Read.</b> Click the <b>head (leftmost) node</b> or the 📄 RESULTS node for the
   final answer — download, copy, or re-run from there. Every page used was actually read
   (📖 read vs 🔗 link-only on searches), and sources are listed at the end.<br>
@@ -838,21 +945,28 @@ function showHelp(){
   $('modal').style.display='flex';
 }
 let LASTOUT='';
-function headText(r){
+async function fetchNode(rid,nid){
+  // the fog's counterpart: WS pushes carry the canvas view only — pull the FULL
+  // node (args + result payload) when something actually reads it
+  try{ return await api('GET',`/runs/${rid}/nodes/${encodeURIComponent(nid)}`); }
+  catch(e){ return (ALL[rid]&&ALL[rid].nodes||{})[nid]||null; }
+}
+async function headText(r){
   const nodes=r.nodes||{};
   const root=nodes['root'];
-  if(root&&root.result&&root.result.text) return root.result.text;   // head owns the answer
+  if(root&&root.has_result&&root.result_chars>0){ const n=await fetchNode(RUN,'root'); return (n&&n.result&&n.result.text)||''; }
   const consumed=new Set(Object.values(nodes).flatMap(n=>[n.parent,...(n.deps||[])].filter(Boolean)));
-  const texts=Object.values(nodes).filter(n=>!consumed.has(n.id)&&n.result&&n.result.text);
-  if(texts.length) return texts.sort((a,b)=>b.result.text.length-a.result.text.length)[0].result.text;
+  const texts=Object.values(nodes).filter(n=>!consumed.has(n.id)&&n.has_result&&n.result_chars>0);
+  if(texts.length){ const best=texts.sort((a,b)=>(b.result_chars||0)-(a.result_chars||0))[0];
+    const n=await fetchNode(RUN,best.id); return (n&&n.result&&n.result.text)||''; }
   return '';
 }
 // tiny markdown renderer for the assembled head document (escapes first, then marks up)
 function mdLite(s){
   let h=esc(s||'');
   h=h.replace(/^### (.*)$/gm,(m,t)=>`<div style="font-weight:bold;margin:10px 0 2px">${t}</div>`);
-  h=h.replace(/^## (.*)$/gm,(m,t)=>`<div style="font-weight:bold;font-size:14.5px;margin:16px 0 4px;color:var(--acc)">${t}</div>`);
-  h=h.replace(/^# (.*)$/gm,(m,t)=>`<div style="font-weight:bold;font-size:17px;margin:4px 0 10px">${t}</div>`);
+  h=h.replace(/^## (.*)$/gm,(m,t)=>`<div style="font-weight:bold;font-size:var(--fs-lg);margin:16px 0 4px;color:var(--acc)">${t}</div>`);
+  h=h.replace(/^# (.*)$/gm,(m,t)=>`<div style="font-weight:bold;font-size:var(--fs-xl);margin:4px 0 10px">${t}</div>`);
   h=h.replace(/\*\*([^*\n]+)\*\*/g,(m,t)=>`<b>${t}</b>`);
   h=h.replace(/^- (https?:\S+?)(&amp;\S+)?(\s*)$/gm,(m,u,a)=>`• <a href="${u+(a||'')}" target="_blank" rel="noopener" style="color:var(--acc)">${u}${a||''}</a>`);
   h=h.replace(/^- (?!\s*<a)(.*)$/gm,'• $1');
@@ -860,26 +974,31 @@ function mdLite(s){
 }
 function ktree(k,d){
   const rows=(k.children||[]).map(c=>ktree(c,d+1)).join('');
-  const own=k.chars?`<span style="color:var(--mut);font-size:11px">${k.chars}ch</span>
-    <div style="color:var(--mut);white-space:pre-wrap;font-size:11.5px">${esc(k.text||'').slice(0,240)}</div>`:'';
+  const own=k.chars?`<span style="color:var(--mut);font-size:var(--fs-xs)">${k.chars}ch</span>
+    <div style="color:var(--mut);white-space:pre-wrap;font-size:var(--fs-xs)">${esc(k.text||'').slice(0,240)}</div>`:'';
   return `<div style="margin-left:${d*18}px;border-left:${d?'1px solid var(--line)':'none'};padding:3px 8px">
-    <b style="font-size:12px">${esc(k.id)}</b> · ${esc(k.intent||'')} ${own}</div>`+rows;
+    <b style="font-size:var(--fs-sm)">${esc(k.id)}</b> · ${esc(k.intent||'')} ${own}</div>`+rows;
 }
 async function showKnowledge(){
   if(!RUN)return;
   const k=await fetch(`/runs/${RUN}/knowledge`).then(r=>r.json());
   const rows=(k.knowledge||[]).map(t=>ktree(t,0)).join('')||'nothing yet — knowledge accumulates as branches finish';
   $('modalbody').innerHTML=`<b>🌳 knowledge tree — what the run knows so far</b>
-    <div style="margin-top:8px;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#0d1420;font-size:12px">${rows}</div>`;
+    <div style="margin-top:8px;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#0d1420;font-size:var(--fs-sm)">${rows}</div>`;
   $('modal').style.display='flex';
 }
-function showOutput(){
+async function showOutput(){
   const r=ALL[RUN]; if(!r)return;
-  const head=headText(r);
-  const body=head||renderResult(Object.fromEntries(Object.entries(r.nodes||{}).filter(([k,n])=>n.result!=null).map(([k,n])=>[k,n.result])));
+  const head=await headText(r);
+  let body=head;
+  if(!body){   // no head text: render every result the run produced (fetched on demand)
+    const full=(await Promise.all(Object.values(r.nodes||{}).filter(n=>n.has_result)
+      .map(n=>fetchNode(RUN,n.id)))).filter(Boolean);
+    body=renderResult(Object.fromEntries(full.map(n=>[n.id,n.result])));
+  }
   LASTOUT=body||'';
   $('modalbody').innerHTML=`<b>📄 final output — ${esc((r.intent||RUN||'').slice(0,60))}</b>
-    <div style="margin-top:8px;color:var(--fg);font-size:13.5px;line-height:1.65;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:16px 20px;background:#0d1420;white-space:pre-wrap">${mdLite(body||'nothing produced yet — the run is still working')}</div>
+    <div style="margin-top:8px;color:var(--fg);font-size:var(--fs-md);line-height:1.65;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:16px 20px;background:#0d1420;white-space:pre-wrap">${mdLite(body||'nothing produced yet — the run is still working')}</div>
     <div class="row" style="margin-top:8px">
       <button onclick="downloadOutput()" title="save the answer as a markdown file">⬇ download</button>
       <button onclick="copyOutput(this)" title="copy the answer to the clipboard">⧉ copy</button>
@@ -918,11 +1037,13 @@ async function clickNode(nid){
   const rid=RUN; if(!rid)return;
   const pend=(await api('GET','/approvals?status=pending')).find(a=>a.node_id===nid&&a.run_id===rid);
   if(pend) return openApproval(pend);
-  const r=ALL[rid]; if(!r)return; const n=(r.nodes||{})[nid]; if(!n)return;
+  const r=ALL[rid]; if(!r)return; const n=await fetchNode(rid,nid); if(!n)return;
   $('detailhint').textContent=`${rid} / ${nid}`;
   const stColor={DONE:'#3fb950',RUNNING:'#58a6ff',WAITING:'#d29922',REPAIRING:'#e3b341',
                  FAILED:'#f85149',BLOCKED:'#f85149',ESCALATED:'#bc4cf0',PENDING:'#8b949e'}[n.state]||'#8b949e';
+  const why=whyText(r,n);
   const rows=[['intent',n.intent],['tool',n.tool||'(planner — LLM decomposes this)'],
+      why?[(isBreak(n)?'⛔':'⏳')+' why',why]:null,
       n.success_predicate?['success when',n.success_predicate]:null,
       n.attempts>1?['attempts',n.attempts]:null,
       n.llm_calls?['llm calls',n.llm_calls]:null,
@@ -947,13 +1068,13 @@ function openApproval(a){
     summary=`<div style="color:var(--dim);margin:4px 0">the agent wants to split <b style="color:var(--fg)">${esc(a.node_id)}</b> into these subtasks:</div>`+
       (a.args.children||[]).map((c,i)=>`<div style="border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:4px 0">
         <b>${i+1}. ${esc(c.intent||'')}</b>
-        <div style="color:var(--dim);font-size:11.5px;margin-top:2px">tool: <b>${esc(c.tool||'planner')}</b>
+        <div style="color:var(--dim);font-size:var(--fs-xs);margin-top:2px">tool: <b>${esc(c.tool||'planner')}</b>
         ${c.deps&&c.deps.length?` · after step ${c.deps.map(d=>d+1).join(', ')}`:''}
         ${c.success_predicate?` · done when: ${esc(c.success_predicate)}`:''}</div></div>`).join('');
   } else {
     summary=`<div style="color:var(--dim);margin:4px 0">the agent wants to run:</div>
       <div style="border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:4px 0">
-        <b>${esc(a.tool)}</b><div style="color:var(--dim);font-size:11.5px;margin-top:3px;white-space:pre-wrap">${esc(renderResult(a.args))}</div></div>`;
+        <b>${esc(a.tool)}</b><div style="color:var(--dim);font-size:var(--fs-xs);margin-top:3px;white-space:pre-wrap">${esc(renderResult(a.args))}</div></div>`;
   }
   const editable=a.kind==='patch'?{children:a.args.children}:a.args;
   $('modalbody').innerHTML=`<b>⏸ next step needs your OK — ${esc(a.node_id)}</b>
@@ -986,7 +1107,7 @@ function showSettings(){
   $('modalbody').innerHTML=`<b>⚙ settings</b>
     <div class="setsec">appearance</div>
     ${setRow('theme','dark or light interface',`<select id="set_theme"><option value="dark" ${UI.theme==='dark'?'selected':''}>dark</option><option value="light" ${UI.theme==='light'?'selected':''}>light</option></select>`)}
-    ${setRow('font size','base UI font (10–18px)',`<input id="set_font" type="number" min="10" max="18" value="${UI.font}">`)}
+    ${setRow('font size','root font scale — scales the whole UI (12–22px)',`<input id="set_font" type="number" min="12" max="22" value="${UI.font}">`)}
     ${setRow('animations','node pulses, agent movement, transitions',`<label class="switch"><input id="set_anim" type="checkbox" ${UI.anim?'checked':''}><span class="track"></span></label>`)}
     ${setRow('auto-fit graph','recenter when switching runs',`<label class="switch"><input id="set_autofit" type="checkbox" ${UI.autoFit?'checked':''}><span class="track"></span></label>`)}
     ${setRow('developer panel','live agents &amp; event log below the graph',`<label class="switch"><input id="set_dev" type="checkbox" ${UI.devOpen?'checked':''}><span class="track"></span></label>`)}
@@ -1003,7 +1124,7 @@ function showSettings(){
       <span class="chip" id="sethint"></span></div>`;
   $('modal').style.display='flex';
   $('set_theme').onchange=e=>saveUI({theme:e.target.value});
-  $('set_font').onchange=e=>saveUI({font:Math.min(18,Math.max(10,+e.target.value||13))});
+  $('set_font').onchange=e=>saveUI({font:Math.min(22,Math.max(12,+e.target.value||16))});
   $('set_anim').onchange=e=>saveUI({anim:e.target.checked});
   $('set_autofit').onchange=e=>saveUI({autoFit:e.target.checked});
   $('set_dev').onchange=e=>saveUI({devOpen:e.target.checked});

@@ -19,6 +19,7 @@ DEFAULT_POLICY = {
     "confirm_actions": True,      # tools not in auto_approve park an approval card
     "auto_approve": ["web_search", "http_fetch", "read_file", "list_dir", "llm"],  # read-only + synthesis
     "approve_dag_edits": False,   # plans validated server-side; True = eyeball every decomposition
+    "auto_compose": True,         # capability gap -> LLM-composed skill (first use stays gated)
     "claim_lease_seconds": 120,   # stale RUNNING nodes requeue after this
     "heartbeat_seconds": 5,
     "max_agents": 4,

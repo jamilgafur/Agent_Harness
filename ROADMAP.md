@@ -3,18 +3,49 @@
 Open items, roughly ordered by value. Shipped history: `CHANGELOG.md` and
 `plan.txt` (the design log, including rejected ideas and their reasons).
 
-## Performance (next)
+## Performance
 
-- **"Fog" on the WebSocket state push** — broadcast the canvas view per node
-  (state/intent/depth/… + a result char-count) and fetch the full node on
-  demand (detail card, output modal). A research run's state push drops from
-  ~200KB to ~5KB; `model_dump` stops walking page-text every broadcast.
-- **Claim sweep** — one lean pending-approvals query per sweep instead of one
-  per active run, and a single pass over each run's nodes (two today).
-- **Pooled HTTP client** for core's sandbox/ollama calls (fresh
-  `httpx.AsyncClient` per call today, including the UI's per-push file proxy).
-- Deferred (after the above pays for itself): run results in their own table
-  (true delta persistence) — only worth it if `/data` moves to slow disk.
+Shipped (see CHANGELOG):
+
+- **"Fog" on the WebSocket state push** — the broadcast carries the canvas view
+  per node (state/intent/depth/… + a result char-count), never result payloads;
+  the full node (args, result) is fetched on demand by the detail card and the
+  output modal (`GET /runs/{id}/nodes/{nid}`). Measured on a 15-node research
+  run: 135KB → 4.2KB per push (32×, 96.9%).
+- **Claim sweep** — one pending-approvals query per sweep (was one per active
+  run) and one pass over each run's nodes (lease requeue + work check merged).
+- **Pooled HTTP client** — one keep-alive `httpx` pool per event loop for core's
+  sandbox/ollama calls (incl. the UI's file proxy) and one shared sync client in
+  the sandbox for the web-search page fan-out — no fresh TCP handshake per call.
+
+Deferred:
+
+- Run results in their own table (true delta persistence) — only worth it if
+  `/data` moves to slow disk.
+
+## Self-evolution (shipped — see CHANGELOG)
+
+The harness adapts and grows as intents are added or restructured:
+
+- **Capability gaps compose new tools** (`evolve.compose_skill` +
+  `core._compose_gaps`) — a plan or exec naming an unregistered tool gets a skill
+  composed for it (LLM spec → sandbox `/create_skill` → hot-reload into the
+  registry), and the plan validates exactly as written. At most one compose per
+  capability per run; a composed tool lands *unvetted* so its first execution
+  still parks the human approval card (`auto_compose` policy turns the loop
+  off).
+- **Plans learn from finished runs** — each finished run distills one lesson
+  (which tools worked / failed, with an example failure) into the `lessons`
+  table; decomposition claims carry the relevant lessons in the planner prompt
+  (`GET /lessons` exposes the memory).
+- **Tool track record** (`tool_stats`) — per-tool ok/failed counts + last
+  failure reason accumulate across runs and ride into the planner prompt, so a
+  capability that keeps failing (composed or built-in) gets a different approach
+  instead of retries.
+
+Next, if the loops earn their keep: feed lessons/track record into repair and
+judge prompts too, and prune composed tools that never succeed (registry
+hygiene).
 
 ## Features
 

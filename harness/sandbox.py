@@ -97,6 +97,12 @@ def list_dir(req: PathReq) -> dict:
 
 
 # ---------- web tools ----------
+# one shared pool for every outbound fetch: web_search fans out to 6 pages per
+# call and the calls repeat per node — a fresh client per call paid a TCP
+# handshake each time (sync client: thread-safe, shared with the fan-out pool)
+_WEB = httpx.Client(timeout=15)
+
+
 def _strip_tags(html: str) -> str:
     return re.sub(r"\s+", " ", unescape(re.sub(r"(?s)<[^>]+>", "", html))).strip()
 
@@ -140,24 +146,24 @@ def _page_text(c: httpx.Client, url: str, cap: int = 1500) -> str:
 def web_search(req: SearchReq) -> dict:
     limit = min(max(req.max_results, 1), 10)
     try:
-        with httpx.Client(timeout=15) as c:
-            r = c.get(f"{SEARX_URL}/search", params={"q": req.query, "format": "json"})
-            if r.status_code == 200:  # instance has JSON enabled
-                results = [{"title": x.get("title", ""), "url": x.get("url", ""),
-                            "snippet": x.get("content", "")}
-                           for x in r.json().get("results", [])[:limit]]
-            else:
-                r = c.get(f"{SEARX_URL}/search", params={"q": req.query})
-                r.raise_for_status()
-                results = _parse_searx_html(r.text, limit)
-            # read the pages, not just snippets: fetch every hit concurrently
-            def fetch(hit):
-                body = _page_text(c, hit["url"], cap=2500)
-                if body:
-                    hit["page_text"] = body
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                list(pool.map(fetch, results))
-            return {"results": results}
+        c = _WEB
+        r = c.get(f"{SEARX_URL}/search", params={"q": req.query, "format": "json"})
+        if r.status_code == 200:  # instance has JSON enabled
+            results = [{"title": x.get("title", ""), "url": x.get("url", ""),
+                        "snippet": x.get("content", "")}
+                       for x in r.json().get("results", [])[:limit]]
+        else:
+            r = c.get(f"{SEARX_URL}/search", params={"q": req.query})
+            r.raise_for_status()
+            results = _parse_searx_html(r.text, limit)
+        # read the pages, not just snippets: fetch every hit concurrently
+        def fetch(hit):
+            body = _page_text(c, hit["url"], cap=2500)
+            if body:
+                hit["page_text"] = body
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(fetch, results))
+        return {"results": results}
     except httpx.HTTPStatusError as e:
         return {"rc": -5, "stderr": f"search backend {e.response.status_code}"}
     except (httpx.ConnectError, httpx.TimeoutException) as e:
@@ -169,12 +175,12 @@ def http_fetch(req: FetchReq) -> dict:
     if not req.url.startswith(("http://", "https://")):
         raise HTTPException(400, "url must start with http:// or https://")
     try:
-        with httpx.Client(timeout=25, follow_redirects=True) as c:
-            r = c.get(req.url, headers={"User-Agent": "harness-research/0.1"})
-            text = r.text
-            if "html" in r.headers.get("content-type", ""):
-                text = _html_to_text(text)
-            return {"status": r.status_code, "url": str(r.url), "content": _clip(text)}
+        r = _WEB.get(req.url, headers={"User-Agent": "harness-research/0.1"},
+                     timeout=25, follow_redirects=True)
+        text = r.text
+        if "html" in r.headers.get("content-type", ""):
+            text = _html_to_text(text)
+        return {"status": r.status_code, "url": str(r.url), "content": _clip(text)}
     except httpx.HTTPStatusError as e:
         return {"rc": -5, "stderr": f"fetch {e.response.status_code}"}
     except (httpx.ConnectError, httpx.TimeoutException) as e:

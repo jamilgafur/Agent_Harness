@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from ..config import load
-from ..llm import LLM
+from ..llm import LLMAPIError, make_llm
 
 # debug: `docker compose kill -s USR1 agent` dumps a live traceback to the logs
 signal.signal(signal.SIGUSR1, lambda *_: faulthandler.dump_traceback())
@@ -35,10 +35,13 @@ CORE = CFG["core_url"]
 def _llm_down(exc: BaseException) -> bool:
     """LLM runner unreachable/mid-crash: timeouts, disconnects, server 5xx.
     Distinguishes 'infra paused' from 'this node is bad' — the repair loop must
-    not spend a node's attempts waiting out a wedged ollama (300s timeouts)."""
+    not spend a node's attempts waiting out a wedged ollama (300s timeouts) or
+    a rate-limited/overloaded hosted endpoint (BYOK)."""
     if isinstance(exc, (httpx.ReadTimeout, httpx.RemoteProtocolError,
                       httpx.ConnectError, httpx.ConnectTimeout)):
         return True
+    if isinstance(exc, LLMAPIError):
+        return exc.status_code == 429 or exc.status_code >= 500
     return type(exc).__name__ == "ResponseError" and getattr(exc, "status_code", 0) >= 500
 
 
@@ -51,7 +54,7 @@ class BaseAgent:
     """
 
     def __init__(self) -> None:
-        self.llm = LLM(CFG["ollama_url"], CFG["model"])
+        self.llm = make_llm(CFG)   # Ollama or BYOK endpoint (harness.toml / env)
         self.http = httpx.Client(base_url=CORE, timeout=30)
         self.phase = "idle"
         self.position: dict[str, str] = {"run_id": "", "node_id": ""}

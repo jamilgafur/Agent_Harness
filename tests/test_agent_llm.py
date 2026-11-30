@@ -737,9 +737,9 @@ def test_invented_script_shell_splits_into_write_then_run():
     regenerated 'python analyze_sales.py' 3x per child while 'can't open file'
     stared it in the face). Split it: the child becomes the script write, the
     run is appended after it and depends on it."""
-    from harness.prompts import resolve_params
     from harness.core import _build_children
     from harness.models import Node
+    from harness.prompts import resolve_params
     a = object.__new__(Agent)
     tools = {"shell": {"required": ["cmd"]}, "read_file": {"required": ["path"]},
              "write_file": {"required": ["path", "content"]}}
@@ -814,9 +814,9 @@ def test_shape_children_never_emits_forward_deps():
     """Top-ups append after the model's own sink; the sink's 'deps = all
     siblings' wiring must not point FORWARD or core rejects the whole plan
     (live T3: 'cannot decompose' x3 -> 1-node run). The sink moves last."""
-    from harness.prompts import resolve_params
     from harness.core import _build_children
     from harness.models import Node
+    from harness.prompts import resolve_params
     a = object.__new__(Agent)
     tools = {"shell": {"required": ["cmd"]}, "read_file": {"required": ["path"]},
              "write_file": {"required": ["path", "content"]}}
@@ -836,6 +836,104 @@ def test_shape_children_never_emits_forward_deps():
     _, errs = _build_children({"root": Node(id="root", intent="t", depth=0)},
                               "root", kids)
     assert errs == []
+
+
+def test_shape_children_orders_forward_deps_topologically():
+    """A dep pointing at a LATER sibling (the model wants the data, its list
+    order is just wrong) must not kill the plan — core rejects forward indices
+    and the whole plan dies (live T3). The order is fixed instead: the edge
+    survives and every dep ends up backward."""
+    from harness.core import _build_children
+    from harness.models import Node
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]}, "shell": {"required": ["cmd"]}}
+    out = {"children": [
+        {"intent": "analyze the retrieved records", "tool": "shell",
+         "args": {"cmd": "true"}, "deps": [1], "success_predicate": "ok"},
+        {"intent": "gather the raw facts", "tool": "web_search",
+         "args": {"query": "facts"}, "deps": [], "success_predicate": "ok"}]}
+    shaped = a._shape_children(out, {"id": "root.1", "depth": 1, "intent": "task"},
+                               tools, resolve_params({}))
+    kids = shaped["children"]
+    assert [c["intent"] for c in kids][:2] == ["gather the raw facts",
+                                              "analyze the retrieved records"]
+    assert kids[1]["deps"] == [0]                    # the edge survived, remapped
+    assert all(d < i for i, c in enumerate(kids)
+               for d in (c.get("deps") or []) if isinstance(d, int))
+    _, errs = _build_children({"root.1": Node(id="root.1", intent="t", depth=1)},
+                              "root.1", kids)
+    assert errs == []
+
+
+def test_shape_children_breaks_sibling_cycles():
+    """Two children dep'd on each other make the graph unbuildable (core:
+    'graph has a cycle'). One edge is dropped deterministically; the plan builds."""
+    from harness.core import _build_children
+    from harness.models import Node
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]}, "shell": {"required": ["cmd"]}}
+    out = {"children": [
+        {"intent": "part one alpha", "tool": "shell",
+         "args": {"cmd": "true"}, "deps": [1], "success_predicate": "ok"},
+        {"intent": "part two beta", "tool": "web_search",
+         "args": {"query": "b"}, "deps": [0], "success_predicate": "ok"}]}
+    shaped = a._shape_children(out, {"id": "root.1", "depth": 1, "intent": "task"},
+                               tools, resolve_params({}))
+    kids = shaped["children"]
+    assert kids[0]["deps"] == [] and kids[1]["deps"] == [0]
+    _, errs = _build_children({"root.1": Node(id="root.1", intent="t", depth=1)},
+                              "root.1", kids)
+    assert errs == []
+
+
+def test_shape_children_keeps_known_id_deps():
+    """The prompt tells the model it may dep on Neighbors/Known ids; the wiring
+    used to strip every non-index dep, silently deleting the information edge.
+    The sink keeps them too — its 'deps = all siblings' rewiring must not lose
+    what the model wired to material outside this child list."""
+    from harness.core import _build_children
+    from harness.models import Node
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]}}
+    out = {"children": [
+        {"intent": "extend the prior findings", "tool": "web_search",
+         "args": {"query": "q"}, "deps": ["root.7"], "success_predicate": "ok"},
+        {"intent": "write up the combined result", "tool": "llm", "args": {},
+         "deps": [0, "root.7"], "success_predicate": "ok"}]}
+    shaped = a._shape_children(out, {"id": "root.1", "depth": 1, "intent": "task"},
+                               tools, resolve_params({}), {"root.7"})
+    kids = shaped["children"]
+    assert kids[0]["deps"] == ["root.7"]
+    assert kids[1]["deps"] == [0, "root.7"]
+    nodes = {"root.1": Node(id="root.1", intent="t", depth=1),
+             "root.7": Node(id="root.7", intent="prior", depth=1)}
+    _, errs = _build_children(nodes, "root.1", kids)
+    assert errs == []
+
+
+def test_shape_children_merges_near_duplicate_children():
+    """'Non-overlapping children' is preached in the prompt and still violated
+    by small models; a twin is a wasted claim + tool call on covered work."""
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]}}
+    out = {"children": [
+        {"intent": "search pruning methods", "tool": "web_search",
+         "args": {"query": "pruning methods"}, "deps": [], "success_predicate": "ok"},
+        {"intent": "search for pruning methods", "tool": "web_search",
+         "args": {"query": "pruning methods overview"}, "deps": [], "success_predicate": "ok"},
+        {"intent": "search quantization effects", "tool": "web_search",
+         "args": {"query": "quantization"}, "deps": [], "success_predicate": "ok"}]}
+    shaped = a._shape_children(out, {"id": "root.1", "depth": 1, "intent": "task"},
+                               tools, resolve_params({}))
+    kids = shaped["children"]
+    assert [c["intent"] for c in kids if c.get("tool") == "web_search"] == \
+        ["search pruning methods", "search quantization effects"]
+    assert [c["tool"] for c in kids] == ["web_search", "web_search", "llm"]
+    assert kids[2]["deps"] == [0, 1]
 
 
 def test_mutation_sub_plan_gets_read_sink_write():
@@ -1381,3 +1479,29 @@ def test_approval_wait_times_out_after_deadline(monkeypatch):
     a.http = NeverDecide()
     out = a._wait("card-1")
     assert out["rc"] == -3 and "unanswered" in out["stderr"]
+
+
+def test_decompose_prompt_carries_past_run_lessons():
+    """Self-evolution: the lessons core attaches to a decomposition claim must
+    reach the planner's prompt — that is what makes the NEXT plan adapt."""
+    captured = {}
+
+    class FakeLlm:
+        calls = 0
+
+        def chat_json(self, sys_p, user_p, **k):
+            captured["prompt"] = user_p
+            return {"children": [{"intent": "s", "tool": "web_search",
+                                  "args": {"query": "q"}, "deps": [],
+                                  "success_predicate": "hits"}]}
+
+    a = object.__new__(Agent)
+    a.llm = FakeLlm()
+    a.decompose({"id": "root", "intent": "t", "depth": 0, "hint": ""}, {},
+                {"web_search": {"required": ["query"]}}, 17, [],
+                {"lessons": '- "old survey" -> answered: web_search okx4',
+                 "tool_stats": "web_search: 4 ok / 1 failed (last failure: rate limited)"})
+    assert "Lessons from past runs" in captured["prompt"]
+    assert "web_search okx4" in captured["prompt"]
+    assert "Tool track record from past runs" in captured["prompt"]
+    assert "web_search: 4 ok / 1 failed" in captured["prompt"]

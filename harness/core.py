@@ -10,12 +10,19 @@ Main loop shapes:
   POST /runs/{id}/nodes/{nid}/result   -> DONE (settles parents) / FAILED (repair loop, then escalate)
 Approvals hold runs steady; the budget governor (max_llm_calls/max_seconds) terminates them.
 Approvals gate the UI, they are NOT an auth boundary: bind to localhost in compose if
-anything untrusted shares the LAN. Single process; asyncio.Lock makes mutations atomic."""
+anything untrusted shares the LAN. Single process; asyncio.Lock makes mutations atomic.
+
+Layout: state lives in four classes — ToolCache (memoized read tools), AgentRegistry
+(heartbeat/position/phase), EventBus (WebSocket fan-out + event log), RunBook (run
+lifecycle + plan shaping). The FastAPI routes below are thin adapters over them.
+Module seams swapped by tests and the offline drivers (examples/): `store`, `RUNS`,
+`_exec_tool`, `_build_children`."""
 import asyncio
 import json
 import re
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -24,6 +31,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
+from . import evolve
 from .config import load
 from .graph import (
     apply_patch,
@@ -35,12 +43,12 @@ from .graph import (
     validate,
 )
 from .models import (
+    DEFAULT_MAX_DEPTH,
     AddedNode,
     ChildIn,
     ClaimIn,
     ConfigIn,
     ConstraintIn,
-    DEFAULT_MAX_DEPTH,
     DecisionIn,
     DecomposeIn,
     ExecIn,
@@ -78,53 +86,154 @@ TOOLS: dict[str, dict[str, Any]] = {
                     "results as material; returns {text}. No args.",
             "required": []},
 }
-AGENT_STALE_S = 15       # heartbeat older than this -> agent shown dead
 DB = Path(CFG["data_dir"]) / "harness.db"
 app = FastAPI(title="harness-core")
-_lock = asyncio.Lock()
-_ws: list[WebSocket] = []
-# agent_id -> liveness/position/phase; in-memory on purpose (dead agents die with core)
-AGENTS: dict[str, dict[str, Any]] = {}
 
-# ---------- shared memory buffer: TTL result cache for idempotent read tools ----------
-# web_search / http_fetch are read-only against the world: identical args inside the
-# TTL window return the memoized result, skipping sandbox+network+egress entirely.
-# It is shared across runs and agents — a fact one agent fetched, all agents reuse.
-TOOL_CACHE_TTL_S = 900
-TOOL_CACHE_MAX = 64
-_CACHEABLE_TOOLS = frozenset({"web_search", "http_fetch"})
-_TOOL_CACHE: "OrderedDict[str, tuple[float, dict[str, Any]]]" = OrderedDict()
-_TOOL_CACHE_STATS = {"hits": 0, "misses": 0}
+# ---------- outbound HTTP: one keep-alive pool per event loop ----------
+# A fresh AsyncClient per call pays a new TCP handshake on every sandbox/ollama
+# hit; one global client breaks under TestClient (fresh event loop per request,
+# and an httpx pool binds to its loop) — pools are keyed by loop and drop with it.
+_POOLS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = \
+    weakref.WeakKeyDictionary()
 
 
-def _tool_cache_key(tool: str, args: dict[str, Any]) -> str:
-    return f"{tool}\x00{json.dumps(args, sort_keys=True, default=str)}"
+def _http() -> httpx.AsyncClient:
+    """Shared AsyncClient for the running loop. Timeouts are per request
+    (`c.post(..., timeout=N)`), so one pool serves every call site."""
+    loop = asyncio.get_running_loop()
+    c = _POOLS.get(loop)
+    if c is None:
+        c = _POOLS[loop] = httpx.AsyncClient()
+    return c
 
 
-def _tool_cache_get(tool: str, args: dict[str, Any]) -> dict[str, Any] | None:
-    hit = _TOOL_CACHE.get(_tool_cache_key(tool, args))
-    if hit is None:
-        _TOOL_CACHE_STATS["misses"] += 1
-        return None
-    ts, val = hit
-    if time.time() - ts > TOOL_CACHE_TTL_S:
-        del _TOOL_CACHE[_tool_cache_key(tool, args)]
-        _TOOL_CACHE_STATS["misses"] += 1
-        return None
-    _TOOL_CACHE.move_to_end(_tool_cache_key(tool, args))
-    _TOOL_CACHE_STATS["hits"] += 1
-    return {**val, "cached": True}   # shallow copy: cached payloads are read-only
+class AgentRegistry:
+    """agent_id -> liveness/position/phase; in-memory on purpose (dead agents
+    die with core). seen() records a heartbeat or a claim; public() adds the
+    age/alive view that /agents and the UI consume."""
+
+    STALE_S = 15       # heartbeat older than this -> agent shown dead
+
+    def __init__(self) -> None:
+        self._agents: dict[str, dict[str, Any]] = {}
+
+    def seen(self, agent_id: str, *, run_id: str = "", node_id: str = "",
+             phase: str = "") -> None:
+        self._agents[agent_id] = {"last_seen": time.time(), "run_id": run_id,
+                                  "node_id": node_id, "phase": phase}
+
+    def get(self, agent_id: str) -> dict[str, Any]:
+        return self._agents.get(agent_id, {})
+
+    def clear(self) -> None:
+        self._agents.clear()
+
+    def public(self) -> dict[str, Any]:
+        now = time.time()
+        return {aid: {**a, "age": round(now - a["last_seen"], 1),
+                      "alive": now - a["last_seen"] < self.STALE_S}
+                for aid, a in self._agents.items()}
+
+    def __len__(self) -> int:
+        return len(self._agents)
 
 
-def _tool_cache_put(tool: str, args: dict[str, Any], val: dict[str, Any]) -> None:
-    # failures (rc != 0) and stderr-bearing sandboxes never enter the cache
-    if isinstance(val, dict) and val.get("rc", 0) not in (0, None):
-        return
-    key = _tool_cache_key(tool, args)
-    _TOOL_CACHE[key] = (time.time(), val)
-    _TOOL_CACHE.move_to_end(key)
-    while len(_TOOL_CACHE) > TOOL_CACHE_MAX:
-        _TOOL_CACHE.popitem(last=False)   # LRU eviction
+class EventBus:
+    """WebSocket fan-out for the UI plus the persisted event log (paper III-B).
+    attach/detach track live sockets; broadcast prunes ones that went away.
+    Events persist through the module-level `store` — looked up at call time,
+    because tests and the offline drivers swap it (`core.store = ...`)."""
+
+    def __init__(self) -> None:
+        self._ws: list[WebSocket] = []
+
+    def attach(self, ws: WebSocket) -> None:
+        self._ws.append(ws)
+
+    def detach(self, ws: WebSocket) -> None:
+        if ws in self._ws:
+            self._ws.remove(ws)
+
+    async def broadcast(self, msg: dict[str, Any]) -> None:
+        dead = []
+        for ws in self._ws:
+            try:
+                await ws.send_text(json.dumps(msg, default=str))
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws.remove(ws)
+
+    async def event(self, run_id: str, level: str, kind: str, sender: str,
+                    receiver: str, msg: str, payload: Any = None) -> None:
+        """Persist one event in the run log and push it to the UI feed."""
+        e = store.log(run_id, level, kind, sender, receiver, msg, payload)
+        await self.broadcast({"type": "log", "event": e})
+
+class ToolCache:
+    """Shared TTL + LRU result cache for idempotent read tools (web_search,
+    http_fetch): identical args inside the TTL window return the memoized result,
+    skipping sandbox+network+egress entirely. Shared across runs and agents —
+    a fact one agent fetched, all agents reuse."""
+
+    TTL_S = 900
+    MAX_ENTRIES = 64
+    CACHEABLE = frozenset({"web_search", "http_fetch"})
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+        self._stats = {"hits": 0, "misses": 0}
+
+    @staticmethod
+    def _key(tool: str, args: dict[str, Any]) -> str:
+        return f"{tool}\x00{json.dumps(args, sort_keys=True, default=str)}"
+
+    def get(self, tool: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        """Memoized result, or None when absent/expired (both count as misses)."""
+        key = self._key(tool, args)
+        hit = self._entries.get(key)
+        if hit is None:
+            self._stats["misses"] += 1
+            return None
+        ts, val = hit
+        if time.time() - ts > self.TTL_S:
+            del self._entries[key]
+            self._stats["misses"] += 1
+            return None
+        self._entries.move_to_end(key)
+        self._stats["hits"] += 1
+        return {**val, "cached": True}   # shallow copy: cached payloads are read-only
+
+    def put(self, tool: str, args: dict[str, Any], val: dict[str, Any]) -> None:
+        # failures (rc != 0) and stderr-bearing sandboxes never enter the cache
+        if isinstance(val, dict) and val.get("rc", 0) not in (0, None):
+            return
+        key = self._key(tool, args)
+        self._entries[key] = (time.time(), val)
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.MAX_ENTRIES:
+            self._entries.popitem(last=False)   # LRU eviction
+
+    def stats(self) -> dict[str, Any]:
+        """Full observability: every memoized call with its age, plus counters."""
+        now = time.time()
+        return {"entries": [{"tool": k.split("\x00", 1)[0],
+                             "args": json.loads(k.split("\x00", 1)[1]),
+                             "age_s": round(now - ts, 1)}
+                            for k, (ts, _) in self._entries.items()],
+                "ttl_s": self.TTL_S, "max_entries": self.MAX_ENTRIES,
+                **self._stats}
+
+    def counters(self) -> dict[str, int]:
+        return dict(self._stats)
+
+    def clear(self) -> dict[str, Any]:
+        n = len(self._entries)
+        self._entries.clear()
+        return {"cleared": n}
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 def tool_arg_errors(nodes: dict[str, Node]) -> list[str]:
@@ -137,252 +246,372 @@ def tool_arg_errors(nodes: dict[str, Node]) -> list[str]:
 
 
 store = Store(DB, event_cap=POLICY.get("event_cap", 500))
+tool_cache = ToolCache()
+agents = AgentRegistry()
+bus = EventBus()
 RUNS: dict[str, dict[str, Any]] = store.load_runs()
 
 
-# ---------- helpers ----------
-def _active(run: dict[str, Any]) -> bool:
-    return any(n.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
-                           NodeState.WAITING) for n in run["nodes"].values())
+# ---------- run book ----------
+def _canvas_keys(n: Node) -> dict[str, Any]:
+    """The two derived display keys the UI sorts/dots on: has output, and the
+    length of its text (sort key for 'best answer'). Cheap: never walks the
+    result payload beyond its text field."""
+    res = n.result
+    return {"has_result": res is not None,
+            "result_chars": len(res.get("text") or "") if isinstance(res, dict) else 0}
 
 
-def _ancestors(run: dict[str, Any], nid: str) -> set:
-    out, stack = set(), list(run["nodes"][nid].deps)
-    while stack:
-        cur = stack.pop()
-        if cur not in out and cur in run["nodes"]:
-            out.add(cur)
-            stack.extend(run["nodes"][cur].deps)
-    return out
+def _canvas_node(n: Node) -> dict[str, Any]:
+    """The 'fog' node view sent on the WebSocket: exactly what the canvas draws
+    (shape, state, labels) plus a result char-count — never the result payload
+    itself. Result dumps (read page-text × hits) made a research run's push
+    ~200KB on every state change; the canvas only ever needs 'has output' and a
+    length to sort by. The full node (args, result) is one GET away:
+    /runs/{id}/nodes/{nid} — fetched when the detail card or output modal
+    actually reads it."""
+    return {"id": n.id, "intent": n.intent, "state": n.state.value, "tool": n.tool,
+            "deps": list(n.deps), "parent": n.parent, "depth": n.depth,
+            "type": n.type.value, "attempts": n.attempts, "llm_calls": n.llm_calls,
+            "hint": n.hint, "success_predicate": n.success_predicate,
+            **_canvas_keys(n)}
 
 
-def _subtree(run: dict[str, Any], nid: str) -> list[str]:
-    """nid plus every node below it via PARENT links (decomposition tree),
-    which is the relation replan deletes along — dep edges ignore parents."""
-    out, frontier = [], [nid]
-    while frontier:
-        cur = frontier.pop()
-        kids = [n.id for n in run["nodes"].values() if n.parent == cur]
-        out += kids
-        frontier += kids
-    return out
+class RunBook:
+    """Run lifecycle and plan shaping over the shared run registry (RUNS):
+    state transitions (settle / collapse / fail cascades / error-driven refine),
+    lease and budget governance, decomposition application, and the state push
+    to the UI. Persistence goes through the module-level `store`, looked up at
+    call time — tests and the offline drivers swap it (`core.store = ...`)."""
 
+    def __init__(self, runs: dict[str, dict[str, Any]]) -> None:
+        self.runs = runs          # shared registry; module alias RUNS is the same dict
+        self.lock = asyncio.Lock()
 
-def _plan_ready(run: dict[str, Any]) -> bool:
-    """Planning checkpoint reached: every abstract node plannable NOW has been
-    decomposed down to atomic tool leaves. Abstract nodes gated behind not-yet-run
-    tool deps can't be worked during planning (their context arrives with the
-    results) — they refine after /go and must NOT block the checkpoint."""
-    if run.get("phase") != "planning":
-        return False
-    nodes = run["nodes"]
-    for n in nodes.values():
-        if n.tool or n.state not in (NodeState.PENDING, NodeState.RUNNING,
-                                     NodeState.REPAIRING):
-            continue
-        gated = any(nodes[d].tool for d in n.deps if d in nodes)
-        if not gated:
+    # ---------- predicates (pure over a run dict) ----------
+
+    @staticmethod
+    def active(run: dict[str, Any]) -> bool:
+        """A run is active while any node is still claimable or in flight."""
+        return any(n.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
+                               NodeState.WAITING) for n in run["nodes"].values())
+
+    @staticmethod
+    def ancestors(run: dict[str, Any], nid: str) -> set:
+        """Transitive dep closure of a node: everything it consumes, transitively."""
+        out, stack = set(), list(run["nodes"][nid].deps)
+        while stack:
+            cur = stack.pop()
+            if cur not in out and cur in run["nodes"]:
+                out.add(cur)
+                stack.extend(run["nodes"][cur].deps)
+        return out
+
+    @staticmethod
+    def subtree(run: dict[str, Any], nid: str) -> list[str]:
+        """nid plus every node below it via PARENT links (decomposition tree),
+        which is the relation replan deletes along — dep edges ignore parents."""
+        out, frontier = [], [nid]
+        while frontier:
+            cur = frontier.pop()
+            kids = [n.id for n in run["nodes"].values() if n.parent == cur]
+            out += kids
+            frontier += kids
+        return out
+
+    @staticmethod
+    def plan_ready(run: dict[str, Any]) -> bool:
+        """Planning checkpoint reached: every abstract node plannable NOW has been
+        decomposed down to atomic tool leaves. Abstract nodes gated behind not-yet-run
+        tool deps can't be worked during planning (their context arrives with the
+        results) — they refine after /go and must NOT block the checkpoint."""
+        if run.get("phase") != "planning":
             return False
-    return True
+        nodes = run["nodes"]
+        for n in nodes.values():
+            if n.tool or n.state not in (NodeState.PENDING, NodeState.RUNNING,
+                                         NodeState.REPAIRING):
+                continue
+            gated = any(nodes[d].tool for d in n.deps if d in nodes)
+            if not gated:
+                return False
+        return True
 
+    @staticmethod
+    def writers(run: dict[str, Any]) -> set[str]:
+        """Nodes that materialize an answer from others' results: the synthesis
+        sink and `$from` write-backs (deliverable writers). They must survive dead
+        siblings and run once their deps are terminal — cascade-blocking them turned
+        one dead leaf into an answerless head and a never-written deliverable."""
+        sink = resolve_params(run.get("params"))["sink_tool"]
+        return {n.id for n in run["nodes"].values()
+                if n.tool == sink or "$from" in json.dumps(n.args or {})}
 
-def _pending_approvals(run_id: str) -> set:
-    return {a["node_id"] for a in store.approvals("pending") if a["run_id"] == run_id}
+    @staticmethod
+    def budget_breach(run: dict[str, Any]) -> str:
+        """Budget governor: returns a reason when the run exceeded its budgets."""
+        if run["stats"]["llm_calls"] >= POLICY["max_llm_calls"]:
+            return f"max_llm_calls={POLICY['max_llm_calls']} reached"
+        if time.time() - run["created"] >= POLICY["max_seconds"]:
+            return f"max_seconds={POLICY['max_seconds']} reached"
+        return ""
 
+    @staticmethod
+    def known_tools(run: dict[str, Any]) -> dict[str, Any]:
+        """TOOLS plus the run's custom synthesis sink name (per-run virtual writer)."""
+        sink = resolve_params(run.get("params"))["sink_tool"]
+        return TOOLS if sink in TOOLS else {**TOOLS, sink: TOOLS["llm"]}
 
-async def _broadcast(msg: dict[str, Any]) -> None:
-    dead = []
-    for ws in _ws:
+    @staticmethod
+    def idx(nid: str) -> int:
+        """Creation order within a parent: root.2 < root.10 (numeric tail, not string)."""
         try:
-            await ws.send_text(json.dumps(msg, default=str))
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _ws.remove(ws)
+            return int(nid.rsplit(".", 1)[1])
+        except (IndexError, ValueError):
+            return 0
 
+    # ---------- lifecycle ----------
 
-async def _event(run_id: str, level: str, kind: str, sender: str, receiver: str,
-                 msg: str, payload: Any = None) -> None:
-    e = store.log(run_id, level, kind, sender, receiver, msg, payload)
-    await _broadcast({"type": "log", "event": e})
+    def pending_approvals(self, run_id: str) -> set:
+        """Node ids of this run currently parked on a human decision."""
+        return {a["node_id"] for a in store.approvals("pending") if a["run_id"] == run_id}
 
+    async def push_state(self, run_id: str, pend: set | None = None) -> None:
+        """Broadcast the run's canvas snapshot (fog nodes, stats, phase, warnings,
+        pending approvals) to every UI socket. `pend` = known pending-approval
+        node ids (the claim sweep passes its set — one query per sweep)."""
+        run = self.runs[run_id]
+        await bus.broadcast({"type": "state", "run_id": run_id,
+                          "nodes": {k: _canvas_node(v) for k, v in run["nodes"].items()},
+                          "stats": run["stats"], "active": self.active(run),
+                          "phase": run.get("phase", "executing"),
+                          "constraints": run.get("constraints", []),
+                          "prompts": run.get("prompts", {}),
+                          "params": run.get("params", {}),
+                          "plan_ready": self.plan_ready(run),
+                          "warnings": lint(run["nodes"]),
+                          "pending": sorted(pend if pend is not None
+                                            else self.pending_approvals(run_id))})
 
-async def _state(run_id: str) -> None:
-    run = RUNS[run_id]
-    await _broadcast({"type": "state", "run_id": run_id,
-                      "nodes": {k: v.model_dump(mode="json") for k, v in run["nodes"].items()},
-                      "stats": run["stats"], "active": _active(run),
-                      "phase": run.get("phase", "executing"),
-                      "constraints": run.get("constraints", []),
-                      "prompts": run.get("prompts", {}),
-                      "params": run.get("params", {}),
-                      "plan_ready": _plan_ready(run),
-                      "warnings": lint(run["nodes"]),
-                      "pending": sorted(_pending_approvals(run_id))})
-
-
-def _writers(run: dict[str, Any]) -> set[str]:
-    """Nodes that materialize an answer from others' results: the synthesis
-    sink and `$from` write-backs (deliverable writers). They must survive dead
-    siblings and run once their deps are terminal — cascade-blocking them turned
-    one dead leaf into an answerless head and a never-written deliverable."""
-    sink = resolve_params(run.get("params"))["sink_tool"]
-    return {n.id for n in run["nodes"].values()
-            if n.tool == sink or "$from" in json.dumps(n.args or {})}
-
-
-def _refine_writer(run: dict[str, Any], nid: str, hint: str) -> None:
-    """A terminal failure whose error names a workspace file gets ONE
-    error-driven refinement of the chain that AUTHORED that file: the content
-    source re-synthesizes with the runtime error in hand, the write re-lands,
-    and the failed node re-runs against the fixed file (dep-ordered behind the
-    write). Measured live: the generated script failed at run time
-    ('ModuleNotFoundError', wrong column names) while its writer sat DONE and
-    every runner burned its retries against the broken artifact — the error
-    never reached the author. Bounded: one refine per content source, one
-    retry per node.
-    shortcut: markers live on the run dict (lost on core restart mid-run), and
-    literal-content writes are not refined — only `$from` chains; upgrade when
-    a live run shows one needing feedback."""
-    n = run["nodes"][nid]
-    if _budget_breach(run):
-        return                       # an out-of-budget run must end, not loop
-    # only the EXECUTION ERROR may attribute a failure to a file — the predicate
-    # echo names every task path (live T2: 'identify failing tests in
-    # bugfix-lab/analyze.py' rewrote a working fix into test code)
-    err = hint.split(" | rc=", 1)[1] if " | rc=" in (hint or "") else ""
-    if not err:
-        return
-    chain = [w for w in run["nodes"].values()
-             if w.tool == "write_file" and w.id != nid
-             and isinstance((w.args or {}).get("content"), dict)
-             and "$from" in w.args["content"]
-             and str(w.args.get("path") or "")
-             and re.search(r"(?<![\w.-])" + re.escape(str(w.args["path"])), err)]
-    if not chain:
-        return
-    w = max(chain, key=lambda x: len(str(x.args.get("path") or "")))
-    s = run["nodes"].get(w.args["content"]["$from"])
-    if s is None:
-        return
-    refined = run.setdefault("refined", [])
-    retried = run.setdefault("retried", [])
-    if s.id not in refined:
-        refined.append(s.id)
-        s.state, s.attempts = NodeState.PENDING, 0
-        s.hint = (f"the file produced from your previous output failed at run "
-                  f"time: {hint}")[:300]
-        w.state, w.attempts, w.hint = NodeState.PENDING, 0, ""
-    if nid in retried:
-        return
-    retried.append(nid)
-    if w.state == NodeState.DONE:
-        n.state, n.attempts, n.hint = NodeState.PENDING, 0, ""
-    else:
-        # re-run AFTER the rewrite, deferred until the write reports DONE. No
-        # dep edge: the runner may already FEED the chain (its output is the
-        # sink's material) — an edge back closed a cycle and deadlocked the run
-        run.setdefault("defer_retry", {}).setdefault(w.id, []).append(nid)
-
-
-def _fail_cascade(run: dict[str, Any], nid: str, hint: str, state: NodeState) -> None:
-    """Terminal failure of ONE node: it -> state, its dep-consumers -> BLOCKED.
-    Parents are NOT escalated (a leaf going purple must not sink the whole run);
-    the parent just carries a pointer hint, so fix & retry on the failing leaf
-    reopens the branch — patch_run lifts BLOCKED nodes whose ancestors cleared."""
-    node = run["nodes"][nid]
-    node.state, node.hint = state, hint
-    writers = _writers(run)
-    for d in descendants(run["nodes"], nid):
-        dn = run["nodes"][d]
-        if dn.id in writers:
-            continue   # writers answer from the material that SURVIVED — blocking
-                       # them turned one dead leaf into an answerless run
-        if dn.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
-                        NodeState.WAITING):
-            dn.state, dn.hint = NodeState.BLOCKED, f"upstream {nid} {state.value.lower()}"
-    if node.parent and node.parent in run["nodes"]:
-        p = run["nodes"][node.parent]
-        if p.state != NodeState.DONE:
-            p.hint = f"child {nid} {state.value.lower()}: {hint}"[:300]
-    _refine_writer(run, nid, hint)   # before collapse: a refined node is alive,
-    _collapse_dead_branch(run, nid)  # its parents must keep waiting for it
-
-
-def _collapse_dead_branch(run: dict[str, Any], nid: str) -> None:
-    """Escalation is terminal: a WAITING parent whose children ALL went terminal
-    can never settle (settle needs all-DONE) — escalate it too, bubbling to the
-    root, so a branch that ran out of repairs fails the run honestly instead of
-    leaving unclaimable WAITING nodes: those hold `_active` true forever (the
-    decomposition benchmark had runs spin until the driver gave up on them)."""
-    pid = run["nodes"][nid].parent
-    terminal = (NodeState.DONE, NodeState.FAILED, NodeState.BLOCKED, NodeState.ESCALATED)
-    writers = _writers(run)
-    while pid and pid in run["nodes"]:
-        p = run["nodes"][pid]
-        kids = [n for n in run["nodes"].values() if n.parent == pid]
-        if p.state != NodeState.WAITING or not kids \
-                or all(k.state == NodeState.DONE for k in kids) \
-                or not all(k.state in terminal for k in kids):
+    def refine_writer(self, run: dict[str, Any], nid: str, hint: str) -> None:
+        """A terminal failure whose error names a workspace file gets ONE
+        error-driven refinement of the chain that AUTHORED that file: the content
+        source re-synthesizes with the runtime error in hand, the write re-lands,
+        and the failed node re-runs against the fixed file (dep-ordered behind the
+        write). Measured live: the generated script failed at run time
+        ('ModuleNotFoundError', wrong column names) while its writer sat DONE and
+        every runner burned its retries against the broken artifact — the error
+        never reached the author. Bounded: one refine per content source, one
+        retry per node.
+        shortcut: markers live on the run dict (lost on core restart mid-run), and
+        literal-content writes are not refined — only `$from` chains; upgrade when
+        a live run shows one needing feedback."""
+        n = run["nodes"][nid]
+        if self.budget_breach(run):
+            return                       # an out-of-budget run must end, not loop
+        # only the EXECUTION ERROR may attribute a failure to a file — the predicate
+        # echo names every task path (live T2: 'identify failing tests in
+        # bugfix-lab/analyze.py' rewrote a working fix into test code)
+        err = hint.split(" | rc=", 1)[1] if " | rc=" in (hint or "") else ""
+        if not err:
             return
-        writer = max((k for k in kids
-                      if k.state == NodeState.DONE
-                      and isinstance(k.result, dict) and k.result.get("text")),
-                     key=lambda k: len(k.deps), default=None)
-        if writer:
-            # partial settle: a sibling died but the writer answered from what
-            # survived — the head must hold that text, not go up empty
-            p.state = NodeState.DONE
-            p.result = {"text": writer.result["text"], "from": writer.id}
-            _settle(run, p.id)
+        chain = [w for w in run["nodes"].values()
+                 if w.tool == "write_file" and w.id != nid
+                 and isinstance((w.args or {}).get("content"), dict)
+                 and "$from" in w.args["content"]
+                 and str(w.args.get("path") or "")
+                 and re.search(r"(?<![\w.-])" + re.escape(str(w.args["path"])), err)]
+        if not chain:
             return
-        failed = ", ".join(k.id for k in kids if k.state != NodeState.DONE)
-        p.state = NodeState.ESCALATED
-        p.hint = f"children failed: {failed}"[:300]
-        for d in descendants(run["nodes"], p.id):   # dep-consumers of a collapsed
-            dn = run["nodes"][d]                    # parent can never run — block
+        w = max(chain, key=lambda x: len(str(x.args.get("path") or "")))
+        s = run["nodes"].get(w.args["content"]["$from"])
+        if s is None:
+            return
+        refined = run.setdefault("refined", [])
+        retried = run.setdefault("retried", [])
+        if s.id not in refined:
+            refined.append(s.id)
+            s.state, s.attempts = NodeState.PENDING, 0
+            s.hint = (f"the file produced from your previous output failed at run "
+                      f"time: {hint}")[:300]
+            w.state, w.attempts, w.hint = NodeState.PENDING, 0, ""
+        if nid in retried:
+            return
+        retried.append(nid)
+        if w.state == NodeState.DONE:
+            n.state, n.attempts, n.hint = NodeState.PENDING, 0, ""
+        else:
+            # re-run AFTER the rewrite, deferred until the write reports DONE. No
+            # dep edge: the runner may already FEED the chain (its output is the
+            # sink's material) — an edge back closed a cycle and deadlocked the run
+            run.setdefault("defer_retry", {}).setdefault(w.id, []).append(nid)
+
+    def fail_cascade(self, run: dict[str, Any], nid: str, hint: str, state: NodeState) -> None:
+        """Terminal failure of ONE node: it -> state, its dep-consumers -> BLOCKED.
+        Parents are NOT escalated (a leaf going purple must not sink the whole run);
+        the parent just carries a pointer hint, so fix & retry on the failing leaf
+        reopens the branch — patch_run lifts BLOCKED nodes whose ancestors cleared."""
+        node = run["nodes"][nid]
+        node.state, node.hint = state, hint
+        writers = self.writers(run)
+        for d in descendants(run["nodes"], nid):
+            dn = run["nodes"][d]
             if dn.id in writers:
-                continue                            # writers still answer
+                continue   # writers answer from the material that SURVIVED — blocking
+                           # them turned one dead leaf into an answerless run
             if dn.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
-                            NodeState.WAITING):     # them too, or they sit claimable
-                dn.state, dn.hint = NodeState.BLOCKED, f"upstream {p.id} escalated"[:300]
-        pid = p.parent
+                            NodeState.WAITING):
+                dn.state, dn.hint = NodeState.BLOCKED, f"upstream {nid} {state.value.lower()}"
+        if node.parent and node.parent in run["nodes"]:
+            p = run["nodes"][node.parent]
+            if p.state != NodeState.DONE:
+                p.hint = f"child {nid} {state.value.lower()}: {hint}"[:300]
+        self.refine_writer(run, nid, hint)   # before collapse: a refined node is alive,
+        self.collapse_dead_branch(run, nid)  # its parents must keep waiting for it
 
-
-def _settle(run: dict[str, Any], nid: str) -> None:
-    """After DONE: complete parents whose children are all DONE (bottom-up).
-    The parent takes its writer child's text (the sink = most deps), so the train
-    of thought climbs: raw results stay on leaves, summaries rise level by level,
-    and the head node ends holding the final answer itself."""
-    node = run["nodes"][nid]
-    if node.parent and node.parent in run["nodes"]:
-        p = run["nodes"][node.parent]
-        kids = [n for n in run["nodes"].values() if n.parent == p.id]
-        if kids and all(k.state == NodeState.DONE for k in kids):
-            p.state = NodeState.DONE
+    def collapse_dead_branch(self, run: dict[str, Any], nid: str) -> None:
+        """Escalation is terminal: a WAITING parent whose children ALL went terminal
+        can never settle (settle needs all-DONE) — escalate it too, bubbling to the
+        root, so a branch that ran out of repairs fails the run honestly instead of
+        leaving unclaimable WAITING nodes: those hold `active` true forever (the
+        decomposition benchmark had runs spin until the driver gave up on them)."""
+        pid = run["nodes"][nid].parent
+        terminal = (NodeState.DONE, NodeState.FAILED, NodeState.BLOCKED, NodeState.ESCALATED)
+        writers = self.writers(run)
+        while pid and pid in run["nodes"]:
+            p = run["nodes"][pid]
+            kids = [n for n in run["nodes"].values() if n.parent == pid]
+            if p.state != NodeState.WAITING or not kids \
+                    or all(k.state == NodeState.DONE for k in kids) \
+                    or not all(k.state in terminal for k in kids):
+                return
             writer = max((k for k in kids
-                          if isinstance(k.result, dict) and k.result.get("text")),
+                          if k.state == NodeState.DONE
+                          and isinstance(k.result, dict) and k.result.get("text")),
                          key=lambda k: len(k.deps), default=None)
-            p.result = ({"text": writer.result["text"], "from": writer.id}
-                        if writer else {k.id: k.result for k in kids})
-            _settle(run, p.id)
-        elif kids and all(k.state in (NodeState.DONE, NodeState.FAILED,
-                                      NodeState.BLOCKED, NodeState.ESCALATED)
-                          for k in kids):
-            # the branch can't settle (someone terminal-failed) and its LAST kid
-            # just finished: _collapse_dead_branch only ran at the failure itself,
-            # while siblings were still live — re-check here or the parent stays
-            # WAITING forever and holds `active` true
-            _collapse_dead_branch(run, nid)
+            if writer:
+                # partial settle: a sibling died but the writer answered from what
+                # survived — the head must hold that text, not go up empty
+                p.state = NodeState.DONE
+                p.result = {"text": writer.result["text"], "from": writer.id}
+                self.settle(run, p.id)
+                return
+            failed = ", ".join(k.id for k in kids if k.state != NodeState.DONE)
+            p.state = NodeState.ESCALATED
+            p.hint = f"children failed: {failed}"[:300]
+            for d in descendants(run["nodes"], p.id):   # dep-consumers of a collapsed
+                dn = run["nodes"][d]                    # parent can never run — block
+                if dn.id in writers:
+                    continue                            # writers still answer
+                if dn.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
+                                NodeState.WAITING):     # them too, or they sit claimable
+                    dn.state, dn.hint = NodeState.BLOCKED, f"upstream {p.id} escalated"[:300]
+            pid = p.parent
 
+    def settle(self, run: dict[str, Any], nid: str) -> None:
+        """After DONE: complete parents whose children are all DONE (bottom-up).
+        The parent takes its writer child's text (the sink = most deps), so the train
+        of thought climbs: raw results stay on leaves, summaries rise level by level,
+        and the head node ends holding the final answer itself."""
+        node = run["nodes"][nid]
+        if node.parent and node.parent in run["nodes"]:
+            p = run["nodes"][node.parent]
+            kids = [n for n in run["nodes"].values() if n.parent == p.id]
+            if kids and all(k.state == NodeState.DONE for k in kids):
+                p.state = NodeState.DONE
+                writer = max((k for k in kids
+                              if isinstance(k.result, dict) and k.result.get("text")),
+                             key=lambda k: len(k.deps), default=None)
+                p.result = ({"text": writer.result["text"], "from": writer.id}
+                            if writer else {k.id: k.result for k in kids})
+                self.settle(run, p.id)
+            elif kids and all(k.state in (NodeState.DONE, NodeState.FAILED,
+                                          NodeState.BLOCKED, NodeState.ESCALATED)
+                              for k in kids):
+                # the branch can't settle (someone terminal-failed) and its LAST kid
+                # just finished: collapse_dead_branch only ran at the failure itself,
+                # while siblings were still live — re-check here or the parent stays
+                # WAITING forever and holds `active` true
+                self.collapse_dead_branch(run, nid)
+
+    def terminate(self, run: dict[str, Any], reason: str) -> None:
+        """Governor stop: every live node ESCALATED -> run leaves the claimable set."""
+        for n in run["nodes"].values():
+            if n.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
+                           NodeState.WAITING):
+                n.state, n.hint = NodeState.ESCALATED, f"budget governor: {reason}"
+                n.claimed_at = 0.0
+
+    def requeue_stale(self, run: dict[str, Any], pend: set | None = None) -> bool:
+        """Lease sweep + work check in ONE pass over the run's nodes: RUNNING
+        nodes past the lease (no pending approval) go back to PENDING, and the
+        return says whether the run still holds claimable work (PENDING /
+        REPAIRING / RUNNING). `pend` is the sweep's pending-approval node ids —
+        pass them in from the caller so the sweep is one approvals query total,
+        not one per active run."""
+        lease = POLICY["claim_lease_seconds"]
+        if pend is None:
+            pend = self.pending_approvals(run["id"])
+        work = False
+        for n in run["nodes"].values():
+            if n.state in (NodeState.PENDING, NodeState.REPAIRING, NodeState.RUNNING):
+                work = True
+            if (n.state == NodeState.RUNNING and n.claimed_at
+                    and time.time() - n.claimed_at > lease and n.id not in pend):
+                n.state, n.hint = NodeState.PENDING, "lease expired (agent died?)"
+                n.claimed_at = 0.0
+                store.log(run["id"], "warn", "lease", "core", "-",
+                          f"{n.id}: lease expired, requeued")
+        return work
+
+    def apply_decompose(self, run: dict[str, Any], nid: str, children: list[Node]) -> list[str]:
+        """Validate as a patch and apply; parent -> WAITING. Caller holds the lock."""
+        parent = run["nodes"].get(nid)
+        if parent is not None and parent.parent in run["nodes"]:
+            # document-shaped runs (the intent names its pieces) wire their sections:
+            # a branch's writer consumes the EARLIER sections' summaries, so it writes
+            # with the previous part in hand and sections cannot race each other —
+            # section branches sit at any depth (part -> chapter -> section)
+            parts = named_parts(run.get("intent") or "")
+            if parts:
+                sink_name = resolve_params(run.get("params"))["sink_tool"]
+                earlier = [s for s in run["nodes"].values()
+                           if s.parent == parent.parent and s.id != nid
+                           and self.idx(s.id) < self.idx(nid)]
+                for c in children:
+                    if c.tool == sink_name:
+                        c.deps += [s.id for s in earlier if s.id not in c.deps]
+        # Tool-gated abstract children KEEP their tool deps: during planning the claim
+        # gate holds them (they refine with real results after /go), and plan_ready
+        # exempts them from the checkpoint. Stripping them here would delete the
+        # information edge from the stored graph — the audit trail must not lie.
+        patch = Patch(ops=[{"op": "add_node", "node": c.model_dump()} for c in children],
+                      reason=f"decompose {nid}")
+        new_nodes, errs = apply_patch(run["nodes"], patch, self.known_tools(run),
+                                      POLICY["max_depth"], POLICY["max_nodes"],
+                                      POLICY["auto_approve"])
+        if errs:
+            return errs
+        new_nodes[nid].state = NodeState.WAITING
+        run["nodes"] = new_nodes
+        run["stats"]["patches"] += 1
+        store.save_run(run)
+        return []
+
+book = RunBook(RUNS)
+
+# ---------- seams: module-level on purpose ----------
+# _exec_tool and _build_children stay module functions: tests and the offline
+# drivers (examples/audit_run.py, examples/benchmark_decomposition.py) swap
+# core._exec_tool wholesale, and tests import core._build_children directly.
 
 async def _exec_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     """Core mediates every tool call to the sandbox. Static tools have fixed
     endpoints; anything else is a dynamic tool from /workspace/tools (P2)."""
     if tool == "llm":   # virtual, agent-side only — never sandboxed
         return {"rc": -7, "stderr": "llm is agent-side; not executable via the sandbox"}
-    if tool in _CACHEABLE_TOOLS:
-        cached = _tool_cache_get(tool, args)
+    if tool in ToolCache.CACHEABLE:
+        cached = tool_cache.get(tool, args)
         if cached is not None:
             return cached
     path = {"shell": "/shell", "read_file": "/read_file", "write_file": "/write_file",
@@ -390,56 +619,17 @@ async def _exec_tool(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             "http_fetch": "/http_fetch"}.get(tool, "/run_tool")
     payload = args if path != "/run_tool" else {"name": tool, "args": args}
     try:
-        async with httpx.AsyncClient(timeout=70) as c:
-            r = await c.post(CFG["sandbox_url"] + path, json=payload)
-            r.raise_for_status()
-            out = r.json()
-            if tool in _CACHEABLE_TOOLS:
-                _tool_cache_put(tool, args, out)
-            return out
+        r = await _http().post(CFG["sandbox_url"] + path, json=payload, timeout=70)
+        r.raise_for_status()
+        out = r.json()
+        if tool in ToolCache.CACHEABLE:
+            tool_cache.put(tool, args, out)
+        return out
     except httpx.HTTPStatusError as e:
         return {"rc": -3, "stdout": "",
                 "stderr": f"sandbox {e.response.status_code}: {e.response.text[:300]}"}
     except (httpx.ConnectError, httpx.TimeoutException) as e:
         return {"rc": -4, "stdout": "", "stderr": f"sandbox unreachable: {type(e).__name__}"}
-
-
-def _budget_breach(run: dict[str, Any]) -> str:
-    """Budget governor: returns a reason when the run exceeded its budgets."""
-    if run["stats"]["llm_calls"] >= POLICY["max_llm_calls"]:
-        return f"max_llm_calls={POLICY['max_llm_calls']} reached"
-    if time.time() - run["created"] >= POLICY["max_seconds"]:
-        return f"max_seconds={POLICY['max_seconds']} reached"
-    return ""
-
-
-def _terminate(run: dict[str, Any], reason: str) -> None:
-    """Governor stop: every live node ESCALATED -> run leaves the claimable set."""
-    for n in run["nodes"].values():
-        if n.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
-                       NodeState.WAITING):
-            n.state, n.hint = NodeState.ESCALATED, f"budget governor: {reason}"
-            n.claimed_at = 0.0
-
-
-def _requeue_stale(run: dict[str, Any]) -> None:
-    """Lease sweep: RUNNING nodes past the lease (no pending approval) go back to PENDING."""
-    lease = POLICY["claim_lease_seconds"]
-    pend = _pending_approvals(run["id"])
-    for n in run["nodes"].values():
-        if (n.state == NodeState.RUNNING and n.claimed_at
-                and time.time() - n.claimed_at > lease and n.id not in pend):
-            n.state, n.hint = NodeState.PENDING, "lease expired (agent died?)"
-            n.claimed_at = 0.0
-            store.log(run["id"], "warn", "lease", "core", "-",
-                      f"{n.id}: lease expired, requeued")
-
-
-def _known_tools(run: dict[str, Any]) -> dict[str, Any]:
-    """TOOLS plus the run's custom synthesis sink name (per-run virtual writer)."""
-    sink = resolve_params(run.get("params"))["sink_tool"]
-    return TOOLS if sink in TOOLS else {**TOOLS, sink: TOOLS["llm"]}
-
 
 def _build_children(nodes: dict[str, Node], nid: str,
                     raw: list[dict[str, Any]]) -> tuple[list[Node], list[str]]:
@@ -480,66 +670,33 @@ def _build_children(nodes: dict[str, Node], nid: str,
     errors += tool_arg_errors({c.id: c for c in children})
     return ([] if errors else children), errors
 
-
-def _idx(nid: str) -> int:
-    """Creation order within a parent: root.2 < root.10 (numeric tail, not string)."""
-    try:
-        return int(nid.rsplit(".", 1)[1])
-    except (IndexError, ValueError):
-        return 0
-
-
-def _apply_decompose(run: dict[str, Any], nid: str, children: list[Node]) -> list[str]:
-    """Validate as a patch and apply; parent -> WAITING. Caller holds the lock."""
-    parent = run["nodes"].get(nid)
-    if parent is not None and parent.parent in run["nodes"]:
-        # document-shaped runs (the intent names its pieces) wire their sections:
-        # a branch's writer consumes the EARLIER sections' summaries, so it writes
-        # with the previous part in hand and sections cannot race each other —
-        # section branches sit at any depth (part -> chapter -> section)
-        parts = named_parts(run.get("intent") or "")
-        if parts:
-            sink_name = resolve_params(run.get("params"))["sink_tool"]
-            earlier = [s for s in run["nodes"].values()
-                       if s.parent == parent.parent and s.id != nid
-                       and _idx(s.id) < _idx(nid)]
-            for c in children:
-                if c.tool == sink_name:
-                    c.deps += [s.id for s in earlier if s.id not in c.deps]
-    # Tool-gated abstract children KEEP their tool deps: during planning the claim
-    # gate holds them (they refine with real results after /go), and _plan_ready
-    # exempts them from the checkpoint. Stripping them here would delete the
-    # information edge from the stored graph — the audit trail must not lie.
-    patch = Patch(ops=[{"op": "add_node", "node": c.model_dump()} for c in children],
-                  reason=f"decompose {nid}")
-    new_nodes, errs = apply_patch(run["nodes"], patch, _known_tools(run),
-                                  POLICY["max_depth"], POLICY["max_nodes"],
-                                  POLICY["auto_approve"])
-    if errs:
-        return errs
-    new_nodes[nid].state = NodeState.WAITING
-    run["nodes"] = new_nodes
-    run["stats"]["patches"] += 1
-    store.save_run(run)
-    return []
-
-
-def _agents_public() -> dict[str, Any]:
-    now = time.time()
-    return {aid: {**a, "age": round(now - a["last_seen"], 1),
-                  "alive": now - a["last_seen"] < AGENT_STALE_S}
-            for aid, a in AGENTS.items()}
 # ---------- endpoints: infra ----------
+def _llm_probe() -> tuple[str, dict[str, str], dict[str, Any]]:
+    """(url, headers, info) for the configured LLM endpoint's cheapest liveness
+    GET: Ollama's tag list, or the BYOK endpoint's model list. The API key
+    travels only in the request header — never returned or logged."""
+    byok = (CFG.get("llm_provider") == "openai" or CFG.get("llm_api_key")
+            or CFG.get("llm_base_url"))
+    base = ((CFG.get("llm_base_url") or "https://api.openai.com/v1").rstrip("/")
+            if byok else CFG["ollama_url"])
+    info = {"provider": "openai" if byok else "ollama", "model": CFG["model"],
+            "endpoint": base, "key_set": bool(CFG.get("llm_api_key"))}
+    url = base + ("/models" if byok else "/api/tags")
+    headers = {"Authorization": f"Bearer {CFG['llm_api_key']}"} if info["key_set"] else {}
+    return url, headers, info
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    ollama_ok = False
+    url, headers, info = _llm_probe()
+    llm_ok = False
     try:
-        async with httpx.AsyncClient(timeout=3) as c:
-            ollama_ok = (await c.get(CFG["ollama_url"] + "/api/tags")).status_code == 200
+        llm_ok = (await _http().get(url, headers=headers, timeout=3)).status_code == 200
     except Exception:
         pass
-    return {"ok": True, "ollama": ollama_ok, "runs": len(RUNS), "agents": len(AGENTS),
-            "tool_cache": {"entries": len(_TOOL_CACHE), **_TOOL_CACHE_STATS}}
+    return {"ok": True, "llm_ok": llm_ok, "llm": info, "runs": len(RUNS),
+            "agents": len(agents),
+            "tool_cache": {"entries": len(tool_cache), **tool_cache.counters()}}
 
 
 @app.get("/tools")
@@ -556,20 +713,18 @@ async def tools_sync() -> dict[str, Any]:
 
 async def _sandbox_get(path: str) -> dict[str, Any]:
     """Sandbox HTTP seam (tests stub this): GET and return JSON."""
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.get(CFG["sandbox_url"] + path)
-        r.raise_for_status()
-        return r.json()
+    r = await _http().get(CFG["sandbox_url"] + path, timeout=10)
+    r.raise_for_status()
+    return r.json()
 
 
 async def _sandbox_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Sandbox HTTP seam (tests stub this): POST and return JSON or HTTP 4xx."""
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post(CFG["sandbox_url"] + path, json=payload)
-        if r.status_code != 200:
-            raise HTTPException(r.status_code,
-                                f"sandbox: {r.json().get('detail', r.text)[:200]}")
-        return r.json()
+    r = await _http().post(CFG["sandbox_url"] + path, json=payload, timeout=10)
+    if r.status_code != 200:
+        raise HTTPException(r.status_code,
+                            f"sandbox: {r.json().get('detail', r.text)[:200]}")
+    return r.json()
 
 
 async def _sync_tools() -> dict[str, Any]:
@@ -616,9 +771,49 @@ async def skills_create(body: SkillIn) -> dict[str, Any]:
     return {"created": body.name, "tool": TOOLS[body.name]}
 
 
+async def _compose_gaps(run: dict[str, Any],
+                        wants: list[tuple[str, str, list[str]]]) -> None:
+    """Self-composition: a plan or exec naming a tool the registry lacks is a
+    capability GAP — the LLM composes a skill for it (at most once per run+name),
+    the sandbox files it through the ordinary /create_skill path, and the plan is
+    accepted as written. Failures are logged and skipped: the caller's 'unknown
+    tool' validation error still bounces into the planner's repair loop. The
+    composed tool lands 'unvetted', so its first execution keeps the human gate."""
+    if not POLICY.get("auto_compose", True):
+        return
+    seen = run.setdefault("composed", {})   # not persisted: one extra compose after a restart at most
+    for tool, intent, argnames in wants:
+        if not tool or tool in TOOLS or tool in seen:
+            continue
+        seen[tool] = True
+        try:
+            spec = await asyncio.to_thread(
+                evolve.compose_skill,
+                {"tool": tool, "intent": intent, "args": argnames,
+                 "available": sorted(TOOLS)}, CFG)
+            await _sandbox_post("/create_skill", spec.model_dump())
+            await _sync_tools()
+        except Exception as e:
+            store.log(run.get("id", "?"), "warn", "compose", "core", "-",
+                      f"could not compose tool {tool!r}: {type(e).__name__}: {e}"[:300])
+            continue
+        if tool in TOOLS:
+            store.log(run.get("id", "?"), "info", "compose", "core", "-",
+                      f"self-composed tool {tool!r}: {spec.desc[:120]}")
+            await bus.event(run.get("id", "?"), "info", "compose", "core", "-",
+                            f"Self-composed tool {tool}: {spec.desc[:120]}")
+
+
 @app.get("/policy")
 def get_policy() -> dict[str, Any]:
     return POLICY
+
+
+@app.get("/lessons")
+def lessons() -> dict[str, Any]:
+    """What the harness learned from finished runs — the self-evolution memory
+    the planner draws on (distilled per run: what worked, what failed)."""
+    return {"lessons": store.lessons()}
 
 
 @app.get("/autosize")
@@ -627,15 +822,15 @@ async def autosize() -> dict[str, Any]:
     shortcut: fixed latency bands; a real autosizer also watches queue depth
     and VRAM — upgrade if the mesh ever shares the GPU with other services."""
     t0 = time.time()
+    url, headers, info = _llm_probe()
     ok = False
     try:
-        async with httpx.AsyncClient(timeout=5) as c:
-            ok = (await c.get(CFG["ollama_url"] + "/api/tags")).status_code == 200
+        ok = (await _http().get(url, headers=headers, timeout=5)).status_code == 200
     except Exception:
         pass
     ms = round((time.time() - t0) * 1000)
     suggested = 1 if not ok else (8 if ms < 200 else 4 if ms < 600 else 2 if ms < 1500 else 1)
-    return {"ollama_ok": ok, "ping_ms": ms if ok else None,
+    return {"llm_ok": ok, "llm": info, "ping_ms": ms if ok else None,
             "suggested_max_agents": suggested, "current": POLICY["max_agents"]}
 
 
@@ -668,40 +863,31 @@ async def set_policy(body: dict[str, Any]) -> dict[str, Any]:
                 raise HTTPException(400, "auto_approve must be a list of tool names")
             clean[k] = [t for t in v if t in TOOLS]
     POLICY.update(clean)
-    await _broadcast({"type": "policy", "policy": POLICY})
+    await bus.broadcast({"type": "policy", "policy": POLICY})
     return POLICY
 
 
 @app.get("/tools/cache")
 def tool_cache_stats() -> dict[str, Any]:
     """Shared-memory buffer observability: what's memoized and how much work it saved."""
-    now = time.time()
-    return {"entries": [{"tool": k.split("\x00", 1)[0],
-                         "args": json.loads(k.split("\x00", 1)[1]),
-                         "age_s": round(now - ts, 1)}
-                        for k, (ts, _) in _TOOL_CACHE.items()],
-            "ttl_s": TOOL_CACHE_TTL_S, "max_entries": TOOL_CACHE_MAX,
-            **_TOOL_CACHE_STATS}
+    return tool_cache.stats()
 
 
 @app.delete("/tools/cache")
 def tool_cache_clear() -> dict[str, Any]:
-    n = len(_TOOL_CACHE)
-    _TOOL_CACHE.clear()
-    return {"cleared": n}
+    return tool_cache.clear()
 
 
 @app.post("/heartbeat")
 async def heartbeat(hb: HeartbeatIn) -> dict[str, Any]:
-    AGENTS[hb.agent_id] = {"last_seen": time.time(), "run_id": hb.run_id,
-                           "node_id": hb.node_id, "phase": hb.phase}
-    await _broadcast({"type": "agents", "agents": _agents_public()})
+    agents.seen(hb.agent_id, run_id=hb.run_id, node_id=hb.node_id, phase=hb.phase)
+    await bus.broadcast({"type": "agents", "agents": agents.public()})
     return {"ok": True}
 
 
 @app.get("/agents")
 def list_agents() -> dict[str, Any]:
-    return _agents_public()
+    return agents.public()
 
 
 # ---------- endpoints: runs ----------
@@ -727,20 +913,20 @@ async def create_run(body: RunIn) -> dict[str, Any]:
            "phase": "executing" if body.nodes else "planning", "constraints": [],
            "prompts": {}, "params": {},
            "stats": {"llm_calls": 0, "execs": 0, "approvals": 0, "patches": 0}}
-    async with _lock:
+    async with book.lock:
         RUNS[run["id"]] = run
         store.save_run(run)
     store.log(run["id"], "info", "run", "user", "core", f"run created: {run['intent'][:80]}")
-    await _broadcast({"type": "run", "run_id": run["id"], "intent": run["intent"]})
-    await _state(run["id"])
+    await bus.broadcast({"type": "run", "run_id": run["id"], "intent": run["intent"]})
+    await book.push_state(run["id"])
     return {"run_id": run["id"]}
 
 
 @app.get("/runs")
 def list_runs() -> list[dict[str, Any]]:
     return [{"id": r["id"], "intent": r["intent"], "created": r["created"],
-             "active": _active(r), "phase": r.get("phase", "executing"),
-             "constraints": r.get("constraints", []), "plan_ready": _plan_ready(r),
+             "active": book.active(r), "phase": r.get("phase", "executing"),
+             "constraints": r.get("constraints", []), "plan_ready": book.plan_ready(r),
              "prompts": r.get("prompts", {}), "params": r.get("params", {}),
              "states": {s.value: sum(1 for n in r["nodes"].values() if n.state == s)
                         for s in NodeState}} for r in sorted(RUNS.values(), key=lambda x: -x["created"])]
@@ -751,13 +937,25 @@ def get_run(run_id: str) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run:
         raise HTTPException(404, "unknown run")
-    return {"id": run["id"], "intent": run["intent"], "active": _active(run),
+    return {"id": run["id"], "intent": run["intent"], "active": book.active(run),
             "phase": run.get("phase", "executing"),
-            "constraints": run.get("constraints", []), "plan_ready": _plan_ready(run),
+            "constraints": run.get("constraints", []), "plan_ready": book.plan_ready(run),
             "prompts": run.get("prompts", {}), "params": run.get("params", {}),
-            "nodes": {k: v.model_dump(mode="json") for k, v in run["nodes"].items()},
+            "nodes": {k: v.model_dump(mode="json") | _canvas_keys(v)
+                      for k, v in run["nodes"].items()},
             "stats": run["stats"], "policy": POLICY, "warnings": lint(run["nodes"]),
-            "pending": sorted(_pending_approvals(run_id))}
+            "pending": sorted(book.pending_approvals(run_id))}
+
+
+@app.get("/runs/{run_id}/nodes/{nid}")
+def get_node(run_id: str, nid: str) -> dict[str, Any]:
+    """Full node on demand — the fog's counterpart. The WS push carries only the
+    canvas view + result char-count; the detail card, args editor and output
+    modal fetch the result payload HERE, once, when it is actually read."""
+    run = RUNS.get(run_id)
+    if not run or nid not in run["nodes"]:
+        raise HTTPException(404, "unknown run or node")
+    return run["nodes"][nid].model_dump(mode="json")
 
 
 @app.get("/runs/{run_id}/snapshot")
@@ -817,16 +1015,16 @@ async def set_guide(run_id: str, body: GuideIn) -> dict[str, Any]:
     if not text:
         raise HTTPException(400, "empty guide")
     added = False
-    async with _lock:
+    async with book.lock:
         cons = run.setdefault("constraints", [])
         if not any(str(c).startswith("guide:") for c in cons):
             cons.append(f"guide: {text}")
             added = True
             store.save_run(run)
     if added:
-        await _event(run_id, "info", "plan", "agent", "core",
+        await bus.event(run_id, "info", "plan", "agent", "core",
                      f"task guide generated: {text[:70]}")
-        await _state(run_id)
+        await book.push_state(run_id)
     return {"ok": True, "constraints": run["constraints"]}
 
 
@@ -851,7 +1049,7 @@ async def set_config(run_id: str, body: ConfigIn) -> dict[str, Any]:
     store.save_run(run)
     store.log(run_id, "info", "plan", "user", "core",
               f"config set: prompts={sorted(prompts) or 'defaults'}, params={params or 'defaults'}")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True, "prompts": prompts, "params": params}
 
 
@@ -872,7 +1070,7 @@ async def add_node(run_id: str, body: AddedNode) -> dict[str, Any]:
         raise HTTPException(404, f"unknown parent node {body.parent!r}")
     if len(run["nodes"]) >= POLICY["max_nodes"]:
         raise HTTPException(400, f"node cap reached ({POLICY['max_nodes']})")
-    async with _lock:
+    async with book.lock:
         i = 1
         while f"{body.parent}.{i}" in run["nodes"]:
             i += 1
@@ -889,9 +1087,9 @@ async def add_node(run_id: str, body: AddedNode) -> dict[str, Any]:
         if sink and nid not in sink.deps:
             sink.deps = [n.id for n in sibs if n.id != sink.id]
         store.save_run(run)
-    await _event(run_id, "info", "plan", "user", "core",
+    await bus.event(run_id, "info", "plan", "user", "core",
                  f"branch added by user: {nid} — {intent[:60]}")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True, "id": nid}
 
 
@@ -920,9 +1118,9 @@ async def update_node(run_id: str, nid: str, body: NodeUpdate) -> dict[str, Any]
         intent = " ".join(body.intent.split())[:300]
         n.intent = intent
     store.save_run(run)
-    await _event(run_id, "info", "plan", "user", "core",
+    await bus.event(run_id, "info", "plan", "user", "core",
                  f"node {nid} edited by user")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True}
 
 
@@ -944,7 +1142,7 @@ async def set_constraints(run_id: str, body: ConstraintIn) -> dict[str, Any]:
     store.save_run(run)
     store.log(run_id, "info", "plan", "user", "core",
               "constraints set: " + ("; ".join(clean) if clean else "(none)"))
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True, "constraints": clean}
 
 
@@ -960,8 +1158,8 @@ async def go(run_id: str) -> dict[str, Any]:
     store.save_run(run)
     store.log(run_id, "info", "plan", "user", "core",
               f"plan approved ({len(run['nodes'])} nodes, "
-              f"{'ready' if _plan_ready(run) else 'partial'}) — execution starts")
-    await _state(run_id)
+              f"{'ready' if book.plan_ready(run) else 'partial'}) — execution starts")
+    await book.push_state(run_id)
     return {"ok": True}
 
 
@@ -976,8 +1174,8 @@ async def replan(run_id: str, nid: str) -> dict[str, Any]:
     if run.get("phase") != "planning":
         raise HTTPException(409, "replan only at the planning checkpoint "
                                  "(after /go, use fix & retry instead)")
-    async with _lock:
-        kids = _subtree(run, nid)
+    async with book.lock:
+        kids = book.subtree(run, nid)
         if any(run["nodes"][d].state == NodeState.RUNNING for d in kids):
             raise HTTPException(409, "a planner is working inside this subtree — wait")
         n = run["nodes"][nid]
@@ -986,12 +1184,12 @@ async def replan(run_id: str, nid: str) -> dict[str, Any]:
         for d in kids:
             del run["nodes"][d]
         n.state, n.tool, n.args, n.result, n.hint = NodeState.PENDING, None, {}, None, ""
-        # same rule as _apply_decompose: plannable NOW (tool deps wait for /go)
+        # same rule as apply_decompose: plannable NOW (tool deps wait for /go)
         n.deps = [d for d in n.deps if d in run["nodes"] and not run["nodes"][d].tool]
         store.save_run(run)
-    await _event(run_id, "info", "plan", "user", "core",
+    await bus.event(run_id, "info", "plan", "user", "core",
                  f"replan: {nid} goes back to the planner ({len(kids)} descendants removed)")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True}
 
 
@@ -1007,14 +1205,14 @@ async def delete_run(run_id: str, force: bool = False) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run:
         raise HTTPException(404, "unknown run")
-    if _active(run):
+    if book.active(run):
         if not force:
             raise HTTPException(409, "run is still active; pass force=1 to stop and delete")
-        _terminate(run, "deleted by user")   # stop the claim/heartbeat dance before removal
-    async with _lock:
+        book.terminate(run, "deleted by user")   # stop the claim/heartbeat dance before removal
+    async with book.lock:
         del RUNS[run_id]
         store.delete_run(run_id)
-    await _broadcast({"type": "run_deleted", "run_id": run_id})
+    await bus.broadcast({"type": "run_deleted", "run_id": run_id})
     return {"ok": True}
 
 
@@ -1022,24 +1220,25 @@ async def delete_run(run_id: str, force: bool = False) -> dict[str, Any]:
 @app.post("/claim")
 async def claim(body: ClaimIn) -> dict[str, Any]:
     terminated: list[str] = []
-    async with _lock:
+    async with book.lock:
         candidates = []  # (run, node) ready across active runs
+        pend: dict[str, set] = {}   # ONE approvals query for the whole sweep
+        for a in store.approvals("pending"):
+            pend.setdefault(a["run_id"], set()).add(a["node_id"])
         for run in sorted(RUNS.values(), key=lambda x: x["created"]):
-            if not _active(run):
+            if not book.active(run):
                 continue
-            if not any(n.state in (NodeState.PENDING, NodeState.REPAIRING, NodeState.RUNNING)
-                       for n in run["nodes"].values()):
+            if not book.requeue_stale(run, pend.get(run["id"], set())):
                 continue   # settled run (no work pending, running, or requeuable): skip scans
-            _requeue_stale(run)
-            breach = _budget_breach(run)
+            breach = book.budget_breach(run)
             if breach:
-                _terminate(run, breach)
+                book.terminate(run, breach)
                 store.save_run(run)
                 store.log(run["id"], "error", "budget", "core", "-",
                           f"run terminated: {breach}")
                 terminated.append(run["id"])
                 continue
-            cands = ready_nodes(run["nodes"], resilient=_writers(run))
+            cands = ready_nodes(run["nodes"], resilient=book.writers(run))
             if run.get("phase") == "planning":
                 # plan-first: only abstract nodes are claimable, and planning runs on
                 # structure, not results — deps WITHOUT a tool are free context, so the
@@ -1067,7 +1266,7 @@ async def claim(body: ClaimIn) -> dict[str, Any]:
             # locality: prefer siblings of the node this agent last worked on (answer 7:
             # agents grow their branch then move up); else deepest ready node
             first = None
-            last = AGENTS.get(body.agent_id, {})
+            last = agents.get(body.agent_id)
             last_run = RUNS.get(last.get("run_id", ""))
             if last_run and last.get("node_id") in last_run["nodes"]:
                 last_parent = last_run["nodes"][last["node_id"]].parent
@@ -1086,8 +1285,8 @@ async def claim(body: ClaimIn) -> dict[str, Any]:
             store.log(run["id"], "info", "task", "core", body.agent_id,
                       f"Task: {body.agent_id} claimed {first.id}",
                       {"node": first.id, "type": "Task"})
-            AGENTS[body.agent_id] = {"last_seen": time.time(), "run_id": run["id"],
-                                     "node_id": first.id, "phase": "claimed"}
+            agents.seen(body.agent_id, run_id=run["id"], node_id=first.id,
+                        phase="claimed")
             store.save_run(run)
             nodes: list[Node] = [first]
             inputs = {d: run["nodes"][d].result for d in first.deps}
@@ -1102,15 +1301,22 @@ async def claim(body: ClaimIn) -> dict[str, Any]:
             context = {"parent_intent": parent.intent if parent else "",
                        "run_intent": run["intent"],
                        "known": known,
+                       # self-evolution: decomposition claims carry the relevant
+                       # past-run lessons + the tool track record (exec claims
+                       # skip the lookups entirely)
+                       "lessons": (evolve.brief(store, run["intent"])
+                                   if first.tool is None else ""),
+                       "tool_stats": (evolve.tool_brief(store)
+                                      if first.tool is None else ""),
                        "siblings": [{"id": s.id, "intent": s.intent, "tool": s.tool}
                                     for s in run["nodes"].values()
                                     if s.parent == first.parent and s.id != first.id]}
     for rid in terminated:
-        await _state(rid)
+        await book.push_state(rid, pend.get(rid, set()))
     if not picked:
         return {"node": None}
-    await _state(run["id"])
-    await _broadcast({"type": "agents", "agents": _agents_public()})
+    await book.push_state(run["id"], pend.get(run["id"], set()))
+    await bus.broadcast({"type": "agents", "agents": agents.public()})
     return {"run_id": run["id"], "node": first.model_dump(mode="json"),
             "nodes": [n.model_dump(mode="json") for n in nodes],
             "inputs": inputs, "siblings": siblings, "tools": TOOLS,
@@ -1125,7 +1331,7 @@ async def redirect(run_id: str, nid: str, body: RedirectIn) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run or nid not in run["nodes"]:
         raise HTTPException(404, "unknown run or node")
-    async with _lock:
+    async with book.lock:
         n = run["nodes"][nid]
         if n.state != NodeState.RUNNING:
             raise HTTPException(409, f"cannot redirect {nid} in state {n.state.value}")
@@ -1135,10 +1341,10 @@ async def redirect(run_id: str, nid: str, body: RedirectIn) -> dict[str, Any]:
         if body.agent_id not in n.routed_past:
             n.routed_past.append(body.agent_id)   # Alg-2: mark agent as visited
         store.save_run(run)
-    await _event(run_id, "warn", "redirect", body.agent_id, "core",
+    await bus.event(run_id, "warn", "redirect", body.agent_id, "core",
                  f"Redirect: {nid} — {body.reason or 'no reason'}",
                  {"node": nid, "type": "Redirect", "reason": body.reason})
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True}
 
 
@@ -1147,7 +1353,7 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run or nid not in run["nodes"]:
         raise HTTPException(404, "unknown run or node")
-    async with _lock:
+    async with book.lock:
         n = run["nodes"][nid]
         if n.state != NodeState.RUNNING:
             # checked BEFORE the spend lands: a stale report must not eat the
@@ -1158,7 +1364,7 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
         n.claimed_at = 0.0
         if body.state == "DONE":
             n.state, n.result, n.hint = NodeState.DONE, body.result, ""
-            _settle(run, nid)
+            book.settle(run, nid)
             for d in run.get("defer_retry", {}).pop(nid, []):
                 dn = run["nodes"].get(d)
                 if dn is not None and dn.state != NodeState.PENDING:
@@ -1175,7 +1381,7 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
                 store.log(run["id"], "info", "loop", body.agent_id or "-", "core",
                           f"{nid}: iteration {n.attempts}/{n.max_iterations}, condition unmet")
             else:
-                _fail_cascade(run, nid,
+                book.fail_cascade(run, nid,
                               body.hint or f"loop: condition unmet after "
                                            f"{n.attempts} iterations",
                               NodeState.ESCALATED)
@@ -1183,33 +1389,41 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
             if n.attempts < POLICY["max_repairs"]:
                 n.state, n.hint = NodeState.REPAIRING, body.hint
             else:
-                _fail_cascade(run, nid, body.hint or f"failed after {n.attempts} attempts",
+                book.fail_cascade(run, nid, body.hint or f"failed after {n.attempts} attempts",
                               NodeState.ESCALATED)
-        breach = _budget_breach(run)
+        breach = book.budget_breach(run)
         if breach:
-            _terminate(run, breach)
+            book.terminate(run, breach)
             store.log(run["id"], "error", "budget", "core", "-",
                       f"run terminated: {breach}")
         store.save_run(run)
-    await _event(run_id, "info" if body.state == "DONE" else "warn",
+        evolve.record(store, run)   # self-evolution: a finished run distills one lesson
+    await bus.event(run_id, "info" if body.state == "DONE" else "warn",
                  "result", body.agent_id or "-", "core",
                  f"Result: {nid} {body.state}" + (f" — {body.hint[:80]}" if body.hint else ""),
                  {"node": nid, "type": "Result", "state": body.state})
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True}
 @app.post("/runs/{run_id}/nodes/{nid}/decompose")
 async def decompose(run_id: str, nid: str, body: DecomposeIn) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run or nid not in run["nodes"]:
         raise HTTPException(404, "unknown run or node")
-    breach = _budget_breach(run)
+    breach = book.budget_breach(run)
     if breach:
-        async with _lock:
-            _terminate(run, breach)
+        async with book.lock:
+            book.terminate(run, breach)
             store.save_run(run)
-        await _event(run_id, "error", "budget", "core", "-", f"run terminated: {breach}")
-        await _state(run_id)
+        await bus.event(run_id, "error", "budget", "core", "-", f"run terminated: {breach}")
+        await book.push_state(run_id)
         raise HTTPException(429, f"budget governor: {breach}")
+    # self-composition: a decomposition naming an unregistered tool is a
+    # capability gap — compose the tool first so the plan validates as written
+    known = book.known_tools(run)
+    await _compose_gaps(run, [(c.tool, c.intent, list(c.args))
+                              for c in body.children
+                              if (c.tool or "").strip().lower() not in ("", "null", "none")
+                              and c.tool not in known])
     children, errs = _build_children(run["nodes"], nid,
                                      [c.model_dump() for c in body.children])
     if errs:
@@ -1218,7 +1432,7 @@ async def decompose(run_id: str, nid: str, body: DecomposeIn) -> dict[str, Any]:
     # must bounce into the agent's repair loop now, not into the user's dialog later
     check = Patch(ops=[{"op": "add_node", "node": c.model_dump()} for c in children],
                   reason=f"decompose {nid}")
-    _, verrs = apply_patch(run["nodes"], check, _known_tools(run), POLICY["max_depth"],
+    _, verrs = apply_patch(run["nodes"], check, book.known_tools(run), POLICY["max_depth"],
                            POLICY["max_nodes"], POLICY["auto_approve"])
     if verrs:
         raise HTTPException(400, verrs)
@@ -1226,19 +1440,19 @@ async def decompose(run_id: str, nid: str, body: DecomposeIn) -> dict[str, Any]:
         a = {"id": uuid.uuid4().hex[:8], "run_id": run_id, "node_id": nid, "kind": "patch",
              "tool": "", "args": {"children": [c.model_dump(mode="json") for c in children]},
              "status": "pending", "result": None, "created": time.time()}
-        async with _lock:
+        async with book.lock:
             run["stats"]["approvals"] += 1
             store.save_approval(a)
-        await _broadcast({"type": "approval", "approval": a})
+        await bus.broadcast({"type": "approval", "approval": a})
         return {"ok": False, "status": "pending_approval", "exec_id": a["id"],
                 "children": [c.id for c in children]}
-    async with _lock:
-        errs = _apply_decompose(run, nid, children)
+    async with book.lock:
+        errs = book.apply_decompose(run, nid, children)
         if errs:
             raise HTTPException(400, errs)
-    await _event(run_id, "info", "patch", "-", "core",
+    await bus.event(run_id, "info", "patch", "-", "core",
                  f"Patch applied: decompose {nid} -> {[c.id for c in children]}")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True, "children": [c.id for c in children]}
 
 
@@ -1247,7 +1461,7 @@ async def patch_run(run_id: str, patch: Patch) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run:
         raise HTTPException(404, "unknown run")
-    async with _lock:
+    async with book.lock:
         new_nodes, errs = apply_patch(run["nodes"], patch, TOOLS, POLICY["max_depth"],
                                       POLICY["max_nodes"], POLICY["auto_approve"])
         errs += tool_arg_errors(new_nodes) if not errs else []
@@ -1256,7 +1470,7 @@ async def patch_run(run_id: str, patch: Patch) -> dict[str, Any]:
         for n in new_nodes.values():  # user fix: re-open BLOCKED nodes whose ancestors cleared
             if n.state == NodeState.BLOCKED and not any(
                     new_nodes[a].state in (NodeState.ESCALATED, NodeState.FAILED)
-                    for a in _ancestors({**run, "nodes": new_nodes}, n.id)):
+                    for a in book.ancestors({**run, "nodes": new_nodes}, n.id)):
                 n.state, n.hint = NodeState.PENDING, ""
         run["nodes"] = new_nodes
         if time.time() - run["created"] >= POLICY["max_seconds"]:
@@ -1270,9 +1484,9 @@ async def patch_run(run_id: str, patch: Patch) -> dict[str, Any]:
                       "budget re-armed after user patch")
         run["stats"]["patches"] += 1
         store.save_run(run)
-    await _event(run_id, "info", "patch", "user", "core",
+    await bus.event(run_id, "info", "patch", "user", "core",
                  f"user patch: {patch.reason or 'manual'}")
-    await _state(run_id)
+    await book.push_state(run_id)
     return {"ok": True}
 
 
@@ -1281,9 +1495,12 @@ async def exec_tool(run_id: str, body: ExecIn) -> dict[str, Any]:
     run = RUNS.get(run_id)
     if not run or body.node_id not in run["nodes"]:
         raise HTTPException(404, "unknown run or node")
+    node = run["nodes"][body.node_id]
+    if body.tool not in TOOLS:
+        # self-composition: an exec naming an unregistered tool is a gap to fill
+        await _compose_gaps(run, [(body.tool, node.intent, list(body.args))])
     if body.tool not in TOOLS:
         raise HTTPException(400, f"unknown tool {body.tool!r}")
-    node = run["nodes"][body.node_id]
     # $from bindings resolve against dep results HERE (server-side), so what the
     # sandbox runs — and what the approval card shows — is the final data
     args, err = resolve_args(run["nodes"], Node(**{**node.model_dump(), "args": body.args}))
@@ -1299,7 +1516,7 @@ async def exec_tool(run_id: str, body: ExecIn) -> dict[str, Any]:
          "result": None, "created": time.time()}
     if not needs_approval:   # execute outside the lock: shell may run up to 60s
         a["result"] = await _exec_tool(body.tool, args)
-    async with _lock:
+    async with book.lock:
         run["stats"]["execs"] += 1
         if needs_approval:
             run["stats"]["approvals"] += 1
@@ -1309,7 +1526,7 @@ async def exec_tool(run_id: str, body: ExecIn) -> dict[str, Any]:
                   + (" (auto-approved)" if not needs_approval else " (awaiting approval)"))
         store.save_run(run)
     if needs_approval:
-        await _broadcast({"type": "approval", "approval": a})
+        await bus.broadcast({"type": "approval", "approval": a})
     return {"exec_id": a["id"], "status": a["status"], "result": a["result"]}
 
 
@@ -1344,19 +1561,19 @@ async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
             children, errs = _build_children(run["nodes"], a["node_id"], edited)
             if errs:
                 raise HTTPException(400, errs)
-            async with _lock:
-                errs = _apply_decompose(run, a["node_id"], children)
+            async with book.lock:
+                errs = book.apply_decompose(run, a["node_id"], children)
                 if errs:
                     raise HTTPException(400, errs)
                 a["status"] = "done"
                 a["result"] = {"applied": True, "children": [c.id for c in children]}
                 store.save_approval(a)
-            await _event(a["run_id"], "info", "approval", "user", "core",
+            await bus.event(a["run_id"], "info", "approval", "user", "core",
                          f"patch approved for {a['node_id']} "
                          f"(edited: {'yes' if edited != a['args']['children'] else 'no'})")
-            await _state(a["run_id"])
+            await book.push_state(a["run_id"])
         else:  # reject -> node REPAIRING with hint; agent re-decomposes with it
-            async with _lock:
+            async with book.lock:
                 if run and a["node_id"] in run["nodes"]:
                     n = run["nodes"][a["node_id"]]
                     if n.state == NodeState.RUNNING:
@@ -1366,10 +1583,10 @@ async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
                         store.save_run(run)
                 a["status"] = "rejected"
                 store.save_approval(a)
-            await _event(a["run_id"], "warn", "approval", "user", "core",
+            await bus.event(a["run_id"], "warn", "approval", "user", "core",
                          f"patch rejected for {a['node_id']}")
-            await _state(a["run_id"])
-        await _broadcast({"type": "approval", "approval": a})
+            await book.push_state(a["run_id"])
+        await bus.broadcast({"type": "approval", "approval": a})
         return {"exec_id": aid, "status": a["status"], "result": a["result"]}
     # kind == exec
     if approved:
@@ -1381,11 +1598,11 @@ async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
         if (node is None or a.get("attempts", node.attempts) != node.attempts
                 or node.state in (NodeState.DONE, NodeState.BLOCKED, NodeState.ESCALATED)):
             a["status"] = "stale"
-            async with _lock:
+            async with book.lock:
                 store.save_approval(a)
-            await _event(a["run_id"], "warn", "approval", "user", "core",
+            await bus.event(a["run_id"], "warn", "approval", "user", "core",
                          f"stale exec card for {a['node_id']} ignored (node moved on)")
-            await _broadcast({"type": "approval", "approval": a})
+            await bus.broadcast({"type": "approval", "approval": a})
             return {"exec_id": aid, "status": "stale", "result": None}
         if a["tool"] in TOOLS:   # first vetted use: a human just approved it by name
             TOOLS[a["tool"]].pop("unvetted", None)
@@ -1395,11 +1612,11 @@ async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
         a["status"] = "done"
     else:
         a["status"] = "rejected"
-    async with _lock:
+    async with book.lock:
         store.save_approval(a)
-    await _event(a["run_id"], "info" if approved else "warn", "approval", "user", "core",
+    await bus.event(a["run_id"], "info" if approved else "warn", "approval", "user", "core",
                  f"exec {a['tool']} {'approved' if approved else 'REJECTED'} on {a['node_id']}")
-    await _broadcast({"type": "approval", "approval": a})
+    await bus.broadcast({"type": "approval", "approval": a})
     return {"exec_id": aid, "status": a["status"], "result": a["result"]}
 
 
@@ -1436,7 +1653,7 @@ def metrics() -> dict[str, Any]:
         done_total += len(done)
         done_first_pass += fp
         per_run[run["id"]] = {"latency_ms": latency_ms, "all_done": all_done,
-                              "active": _active(run), "frt_ms": frt_ms,
+                              "active": book.active(run), "frt_ms": frt_ms,
                               "max_depth": d, "nodes": len(nodes),
                               "llm_calls": run["stats"]["llm_calls"]}
     finished = [v for v in per_run.values() if not v["active"]]
@@ -1461,10 +1678,10 @@ def metrics() -> dict[str, Any]:
 @app.get("/workspace/files")
 async def ws_files(path: str = ".") -> dict[str, Any]:
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(CFG["sandbox_url"] + "/list_dir", json={"path": path})
-            r.raise_for_status()
-            return r.json()
+        r = await _http().post(CFG["sandbox_url"] + "/list_dir", json={"path": path},
+                               timeout=10)
+        r.raise_for_status()
+        return r.json()
     except Exception as e:
         raise HTTPException(502, f"sandbox: {type(e).__name__}")
 
@@ -1472,10 +1689,10 @@ async def ws_files(path: str = ".") -> dict[str, Any]:
 @app.get("/workspace/file")
 async def ws_file(path: str) -> dict[str, Any]:
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.post(CFG["sandbox_url"] + "/read_file", json={"path": path})
-            r.raise_for_status()
-            return r.json()
+        r = await _http().post(CFG["sandbox_url"] + "/read_file", json={"path": path},
+                               timeout=10)
+        r.raise_for_status()
+        return r.json()
     except httpx.HTTPStatusError as e:
         raise HTTPException(e.response.status_code, e.response.text[:200])
     except Exception as e:
@@ -1486,18 +1703,17 @@ async def ws_file(path: str) -> dict[str, Any]:
 @app.websocket("/ws")
 async def ws(websocket: WebSocket) -> None:
     await websocket.accept()
-    _ws.append(websocket)
+    bus.attach(websocket)
     for rid in RUNS:
-        await _state(rid)
-    await websocket.send_text(json.dumps({"type": "agents", "agents": _agents_public()},
+        await book.push_state(rid)
+    await websocket.send_text(json.dumps({"type": "agents", "agents": agents.public()},
                                          default=str))
     await websocket.send_text(json.dumps({"type": "policy", "policy": POLICY}, default=str))
     try:
         while True:
             await websocket.receive_text()   # ignore client msgs; keep alive
     except WebSocketDisconnect:
-        if websocket in _ws:
-            _ws.remove(websocket)
+        bus.detach(websocket)
 
 
 @app.get("/")

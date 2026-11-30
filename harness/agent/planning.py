@@ -15,7 +15,7 @@ import re
 from typing import Any
 
 from ..ensemble import Ensemble
-from ..graph import named_parts
+from ..graph import _tokens, named_parts
 from ..prompts import DEFAULT_PARAMS, resolve_params, resolve_prompt
 from .writing import _code_ok
 
@@ -146,33 +146,75 @@ def _norm_child(c: dict[str, Any], sink: str) -> dict[str, Any]:
     return c
 
 
+def _same_task(a: str, b: str) -> bool:
+    """Two children phrased differently but covering the same words are the same
+    subtask ('search pruning methods' / 'search for pruning methods')."""
+    ta, tb = _tokens(a), _tokens(b)
+    return bool(ta and tb and len(ta & tb) / len(ta | tb) > 0.8)
+
+
+def _wire(children: list[dict[str, Any]], sink: str,
+          known: set[str] | tuple = ()) -> list[dict[str, Any]]:
+    """Build a valid sibling execution order from the model's declared deps.
+
+    Core rejects the whole plan on a forward sibling index (live T3: 'cannot
+    decompose' x3 -> 1-node run), so non-sink siblings are ordered topologically
+    — smallest-ready-first, which keeps an already-valid plan's exact order —
+    and the sinks stay LAST (every sibling feeds them; top-ups append after the
+    model's own sink). String deps (ids listed under Neighbors/Known) are real
+    information edges and survive — but only ids the agent can actually resolve
+    (core rejects the whole plan on an unknown id), so the rest are dropped.
+    Also dropped: back-edges to a synthesis sink (its 'deps = all siblings'
+    rewiring would make them cycles) and sibling-cycle edges."""
+    n = len(children)
+    known = set(known)
+    sinks = {i for i, c in enumerate(children) if c.get("tool") == sink}
+    ints: dict[int, list[int]] = {
+        i: [d for d in c.get("deps") or []
+            if isinstance(d, int) and 0 <= d < n and d != i and d not in sinks]
+        for i, c in enumerate(children)}
+    body = [i for i in range(n) if i not in sinks]
+    order: list[int] = []
+    placed: set[int] = set()
+    while len(order) < len(body):
+        for i in body:
+            if i not in placed and all(d in placed for d in ints[i]):
+                order.append(i)
+                placed.add(i)
+                break
+        else:                       # sibling cycle: keep original order for the rest
+            order += [i for i in body if i not in placed]
+            break
+    order += sorted(sinks)          # sinks last, in their own order
+    remap = {old: new for new, old in enumerate(order)}
+    out = []
+    for new, old in enumerate(order):
+        c = dict(children[old])
+        c["deps"] = [remap[d] if isinstance(d, int) else d
+                     for d in c.get("deps") or []
+                     if isinstance(d, str) and d in known   # resolvable run-node id
+                     or (isinstance(d, int) and d in ints[old] and remap[d] < new)]
+        out.append(c)
+    return out
+
+
 def _force_synthesis(children: list[dict[str, Any]], intent: str,
                      gather: tuple = GATHER_TOOLS,
                      sink: str = SINK_TOOL, depth: int = 0,
-                     tools: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                     tools: dict[str, Any] | None = None,
+                     known: set[str] | tuple = ()) -> list[dict[str, Any]]:
     """Research-shaped decompositions must converge on ONE synthesis sink fed
     by every other child. A 3b model places it wrong ~half the time (or skips
     grounding entirely, answering from memory), so pin the shape deterministically
     in the same spot where we normalize model output."""
-    children = [_norm_child(c, sink) for c in children]
-    # the sink must sit LAST — every sibling feeds it. Shaping appends top-ups
-    # after the model's own sink, and the sink's 'deps = all siblings' wiring
-    # then pointed FORWARD: core rejected the whole plan (live T3: 'cannot
-    # decompose' x3 -> 1-node run).
-    si = [i for i, c in enumerate(children) if c.get("tool") == sink]
-    if si and si[-1] != len(children) - 1:
-        seq = [i for i in range(len(children)) if i not in si] + si
-        remap = {old: new for new, old in enumerate(seq)}
-        children = [dict(children[i],
-                         deps=[remap[d] if isinstance(d, int) and d in remap else d
-                               for d in (children[i].get("deps") or [])])
-                    for i in seq]
+    children = _wire([_norm_child(c, sink) for c in children], sink, known)
     if depth >= 2 and children \
             and all(not c.get("tool") or c.get("tool") == sink for c in children):
         # anti-recursion guard: small models recurse 'split into pieces' forever
         # (depth-7 abstract trees). Sections/subsections live at depth 0-1; below
         # that, 'abstract' children ARE the leaves — ground them into real work.
-        kids = [dict(c, tool=t, args=a, deps=[],
+        kids = [dict(c, tool=t, args=a, deps=[d for d in (c.get("deps") or [])
+                                              if isinstance(d, str)],
                      success_predicate="relevant results returned")
                 for c, (t, a) in
                 ((c, _ground_on(tools, gather, intent, str(c.get("intent", ""))))
@@ -206,9 +248,6 @@ def _force_synthesis(children: list[dict[str, Any]], intent: str,
         return children   # pure task shape deeper in the tree — leave it
     kids = [dict(c) for c in children]
     n = len(kids)
-    for i, c in enumerate(kids):  # clamp stale indices; deps arrive as sibling indices
-        c["deps"] = [d for d in c.get("deps") or []
-                     if isinstance(d, int) and 0 <= d < n and d != i]
     # flatten degenerate prefix chains: gather children deps'd only on earlier
     # gather children are independent (args are static — no data flows between
     # them), so cumulative chaining just serializes execution for no reason
@@ -238,7 +277,10 @@ def _force_synthesis(children: list[dict[str, Any]], intent: str,
         for i, c in enumerate(kids):
             if i != sink_i and sink_i in c["deps"]:
                 c["deps"].remove(sink_i)
-        kids[sink_i]["deps"] = [i for i in range(n) if i != sink_i]
+        # every sibling feeds the sink — its Known-id deps (information edges
+        # the model wired) survive the rewiring
+        kids[sink_i]["deps"] = [i for i in range(n) if i != sink_i] + \
+            [d for d in kids[sink_i]["deps"] if isinstance(d, str)]
         return kids
     syn = next((i for i, c in enumerate(kids) if c.get("tool") == sink), None)
     if syn is None:
@@ -249,7 +291,8 @@ def _force_synthesis(children: list[dict[str, Any]], intent: str,
     for i, c in enumerate(kids):  # nothing downstream of synthesis may point back at it
         if i != syn and syn in c["deps"]:
             c["deps"].remove(syn)
-    kids[syn]["deps"] = [i for i in range(n) if i != syn]
+    kids[syn]["deps"] = [i for i in range(n) if i != syn] + \
+        [d for d in kids[syn]["deps"] if isinstance(d, str)]
     return kids
 
 
@@ -393,15 +436,23 @@ class PlannerMixin:
                   + (f"Known material (summaries that already exist in this run — "
                      f"decompose the gaps, dep on these ids if a child needs one): "
                      f"{known}\n" if known else "")
+                  + (f"Lessons from past runs (adapt the plan to them — repeat none "
+                     f"of their failures):\n{str(context['lessons'])}\n"
+                     if context and context.get("lessons") else "")
                   + f"Available tools with required args: {spec}\n"
-                  f"Inputs from dependencies: {brief}\n"
+                  + (f"Tool track record from past runs (prefer proven tools; a "
+                     f"tool with failures needs a different approach, not a retry): "
+                     f"{str(context['tool_stats'])}\n"
+                     if context and context.get("tool_stats") else "")
+                  + f"Inputs from dependencies: {brief}\n"
                   f"args keys must match the required names exactly "
                   f"(e.g. write_file takes path and content).\n"
                   f"Hint from previous failure: {node.get('hint') or 'none'}")
         return sys_p, prompt
 
     def _shape_children(self, out: dict[str, Any] | None, node: dict[str, Any],
-                        tools: dict[str, Any], pa: dict[str, Any]) -> dict[str, Any] | None:
+                        tools: dict[str, Any], pa: dict[str, Any],
+                        known: set[str] | tuple = ()) -> dict[str, Any] | None:
         """Deterministic post-processing of one raw model plan: cap, sink slot,
         named-parts top-up, synthesis pinning, per-run max_results, branch deepen."""
         if not out or not isinstance(out.get("children"), list) or not out["children"]:
@@ -414,6 +465,31 @@ class PlannerMixin:
                 and any(c.get("tool") in gather for c in kids) \
                 and not any(c.get("tool") == sink for c in kids):
             kids = kids[:cap - 1]
+        # the prompt preaches non-overlapping children; small models still plan
+        # near-duplicates ('search pruning methods' twice) — a twin burns a claim
+        # and a tool call on work already covered. Merge: first twin wins, absorbs
+        # the dropped twin's deps, and sibling indices are remapped (dropping an
+        # element shifts every later index).
+        seen: list[dict[str, Any]] = []
+        remap: dict[int, int] = {}
+        for i, c in enumerate(kids):
+            for j, s in enumerate(seen):
+                if (c.get("tool") or "") == (s.get("tool") or "") \
+                        and _same_task(str(c.get("intent", "")), str(s.get("intent", ""))):
+                    remap[i] = j
+                    s["deps"] = list((s.get("deps") or []) + (c.get("deps") or []))
+                    break
+            else:
+                remap[i] = len(seen)
+                seen.append(c)
+        for j, s in enumerate(seen):
+            ds: list[Any] = []
+            for d in s.get("deps") or []:
+                t = remap.get(d, d) if isinstance(d, int) else d
+                if t != j and t not in ds:
+                    ds.append(t)
+            s["deps"] = ds
+        kids = seen
         # the intent names its pieces ("with an abstract, introduction …") -> every
         # named piece must have a branch; the model merging small sections is its
         # classic failure, so coverage is topped up here, not preached in the prompt
@@ -502,7 +578,7 @@ class PlannerMixin:
                 run["deps"] = list(run.get("deps") or []) + [i]
                 kids.append(run)
         kids = _force_synthesis(kids, node["intent"], gather, sink,
-                                node.get("depth", 0), tools)
+                                node.get("depth", 0), tools, known)
         # a task promising corrected FILE contents must have its sink PRODUCE
         # those contents: framed as analysis ('locate the failing test') the sink
         # answered prose and the write-back shipped it over the source (live T2).
@@ -549,19 +625,26 @@ class PlannerMixin:
         plans, debates them, and votes one winner — every candidate is still
         shape-pinned by _shape_children before it can enter the ballot."""
         pa = resolve_params(params)
+        # ids the model may legally dep on (Neighbors/Known from the context):
+        # _wire keeps such string deps only when they resolve (core would reject
+        # the whole plan on an unknown id)
+        known = {str(x.get("id")) for key in ("known", "siblings")
+                 for x in ((context or {}).get(key) or [])
+                 if isinstance(x, dict) and x.get("id")}
         sys_p, prompt = self._decompose_prompt(node, inputs, tools, max_depth,
                                                constraints, context, prompts, pa)
         if pa["samples"] <= 1 and pa["debate_rounds"] <= 0:
             out = self.llm.chat_json(sys_p, prompt, model=pa["model"],
                                      temperature=pa["temperature"], schema=CHILDREN_SCHEMA)
-            return self._shape_children(out, node, tools, pa)
+            return self._shape_children(out, node, tools, pa, known)
         ens = Ensemble(self.llm, sys_p, model=pa["model"],
                        temperature=pa["temperature"], prompts=prompts)
         raws = ens.sample(prompt, pa["samples"], CHILDREN_SCHEMA)
         if not raws:
             return None
         raws = ens.debate(prompt, raws, pa["debate_rounds"], CHILDREN_SCHEMA)
-        plans = [p for p in (self._shape_children(r, node, tools, pa) for r in raws) if p]
+        plans = [p for p in (self._shape_children(r, node, tools, pa, known)
+                             for r in raws) if p]
         if not plans:
             return None
         if len(plans) == 1:

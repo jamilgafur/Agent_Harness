@@ -49,6 +49,10 @@ class Store:
             "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             "  run_id TEXT, ts REAL, level TEXT, kind TEXT, sender TEXT, receiver TEXT,"
             "  msg TEXT, payload TEXT);"
+            "CREATE TABLE IF NOT EXISTS lessons (run_id TEXT PRIMARY KEY, ts REAL,"
+            "  task TEXT, outcome TEXT, detail TEXT);"
+            "CREATE TABLE IF NOT EXISTS tool_stats (tool TEXT PRIMARY KEY,"
+            "  ok INTEGER DEFAULT 0, bad INTEGER DEFAULT 0, hint TEXT DEFAULT '');"
         )
         try:  # migration for DBs created before approval kinds existed
             self.db.execute("ALTER TABLE approvals ADD COLUMN kind TEXT DEFAULT 'exec'")
@@ -145,3 +149,36 @@ class Store:
                 "args": json.loads(r[4]), "status": r[5], "result": json.loads(r[6]),
                 "created": r[7], "kind": r[8] if len(r) > 8 else "exec",
                 "attempts": r[9] if len(r) > 9 else 0}
+
+    def add_lesson(self, run_id: str, task: str, outcome: str, detail: str) -> bool:
+        """One distilled lesson per run (self-evolution memory). INSERT OR IGNORE:
+        evolve.record runs after every report and must stay idempotent across
+        restarts too. Returns True when this call actually stored the row."""
+        cur = self.db.execute("INSERT OR IGNORE INTO lessons VALUES (?,?,?,?,?)",
+                              (run_id, time.time(), task, outcome, detail))
+        self.db.commit()
+        return cur.rowcount == 1
+
+    def lessons(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT run_id, ts, task, outcome, detail FROM lessons"
+            " ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(zip(("run_id", "ts", "task", "outcome", "detail"), r)) for r in rows]
+
+    def bump_tool(self, tool: str, ok: bool, hint: str = "") -> None:
+        """One cross-run outcome for a tool (self-evolution memory). Called only
+        when a run's lesson row actually lands, so counts never double."""
+        self.db.execute(
+            "INSERT INTO tool_stats (tool, ok, bad, hint) VALUES (?,?,?,?)"
+            " ON CONFLICT(tool) DO UPDATE SET ok = ok + excluded.ok,"
+            " bad = bad + excluded.bad,"
+            " hint = CASE WHEN excluded.hint = '' THEN tool_stats.hint"
+            " ELSE excluded.hint END",
+            (tool, 1 if ok else 0, 0 if ok else 1, hint[:200]))
+        self.db.commit()
+
+    def tool_stats(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT tool, ok, bad, hint FROM tool_stats"
+            " ORDER BY bad DESC, ok DESC LIMIT ?", (int(limit),)).fetchall()
+        return [dict(zip(("tool", "ok", "bad", "hint"), r)) for r in rows]

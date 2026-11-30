@@ -81,7 +81,7 @@ def test_web_search_reads_every_hit_and_survives_dead_urls(monkeypatch):
                 return _Resp(200, pages[url])
             raise sb.httpx.ConnectError("dead")
 
-    monkeypatch.setattr(sb.httpx, "Client", FakeClient)
+    monkeypatch.setattr(sb, "_WEB", FakeClient())
     from fastapi.testclient import TestClient
     out = TestClient(sb.app).post(
         "/web_search", json={"query": "x", "max_results": 5}).json()

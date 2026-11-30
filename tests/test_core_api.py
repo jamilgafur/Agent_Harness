@@ -20,6 +20,7 @@ def client(monkeypatch, tmp_path):
     core.POLICY["max_repairs"] = 2
     core.POLICY["approve_dag_edits"] = False
     core.POLICY["claim_lease_seconds"] = 120
+    core.POLICY["auto_compose"] = True
     core.POLICY["max_llm_calls"] = 500
     core.POLICY["max_seconds"] = 7200
     for k in [k for k, v in core.TOOLS.items() if v.get("dynamic")]:
@@ -29,7 +30,7 @@ def client(monkeypatch, tmp_path):
     core.store = core.Store(tmp_path / "t.db")
     core.RUNS.clear()
     core.RUNS.update(core.store.load_runs())
-    core.AGENTS.clear()
+    core.agents.clear()
     return TestClient(core.app)
 
 
@@ -344,9 +345,9 @@ def test_workspace_proxy(client, monkeypatch):
         def __init__(self, **kw): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def post(self, url, json=None): return R()
+        async def post(self, url, json=None, **kw): return R()
 
-    monkeypatch.setattr(core.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(core, "_http", lambda: FakeClient())
     assert client.get("/workspace/files").json()["entries"] == ["paper.md", "refs/"]
     assert client.get("/workspace/file?path=paper.md").json()["entries"] is not None
 
@@ -461,15 +462,15 @@ def test_dynamic_tools_sync_and_exec_routing(client, monkeypatch):
         def __init__(self, **kw): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def get(self, url):
+        async def get(self, url, **kw):
             calls.append((url, None))
             return R()
 
-        async def post(self, url, json=None):
+        async def post(self, url, json=None, **kw):
             calls.append((url, json))
             return R()
 
-    monkeypatch.setattr(core.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(core, "_http", lambda: FakeClient())
     # sync pulls sandbox dynamic tools into the registry
     out = client.post("/tools/sync").json()
     assert "shout" in out["synced"]
@@ -502,7 +503,7 @@ def test_dynamic_tools_sync_and_exec_routing(client, monkeypatch):
                          {"name": "shout", "args": {"text": "hi"}})
     # hot-reload prunes: re-sync with an empty discovery -> dynamic tools gone
     class EmptyClient(FakeClient):
-        async def get(self, url):
+        async def get(self, url, **kw):
             calls.append((url, None))
             return R2()
 
@@ -510,7 +511,7 @@ def test_dynamic_tools_sync_and_exec_routing(client, monkeypatch):
         def raise_for_status(self): pass
         def json(self): return {"tools": {}}
 
-    monkeypatch.setattr(core.httpx, "AsyncClient", EmptyClient)
+    monkeypatch.setattr(core, "_http", lambda: EmptyClient())
     out2 = client.post("/tools/sync").json()
     assert "shout" not in out2["tools"] and "shout" not in core.TOOLS
 
@@ -522,21 +523,36 @@ def test_autosize_and_policy_auto_approve(client, monkeypatch):
         def __init__(self, **kw): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
-        async def get(self, url): return R()
-    monkeypatch.setattr(core.httpx, "AsyncClient", FakeClient)
+        async def get(self, url, **kw): return R()
+    monkeypatch.setattr(core, "_http", lambda: FakeClient())
     out = client.get("/autosize").json()
-    assert out["ollama_ok"] is True
+    assert out["llm_ok"] is True
+    assert {"provider", "model", "endpoint", "key_set"} <= set(out["llm"])
     assert 1 <= out["suggested_max_agents"] <= 8 and out["ping_ms"] is not None
 
     class DownClient(FakeClient):
-        async def get(self, url): raise core.httpx.ConnectError("down")
-    monkeypatch.setattr(core.httpx, "AsyncClient", DownClient)
+        async def get(self, url, **kw): raise core.httpx.ConnectError("down")
+    monkeypatch.setattr(core, "_http", lambda: DownClient())
     out = client.get("/autosize").json()
-    assert out["ollama_ok"] is False and out["suggested_max_agents"] == 1
+    assert out["llm_ok"] is False and out["suggested_max_agents"] == 1
 
     ok = client.post("/policy", json={"auto_approve": ["shell", "write_file"]})
     assert ok.status_code == 200 and ok.json()["auto_approve"] == ["shell", "write_file"]
     core.POLICY["auto_approve"] = []
+
+
+def test_health_probe_tracks_byok_config(monkeypatch):
+    # BYOK: the configured endpoint is probed at /models with the key only in
+    # the request header — the info dict exposes just `key_set`, never the key
+    monkeypatch.setattr(core, "CFG", {**core.CFG, "llm_provider": "openai",
+                                      "llm_base_url": "https://openrouter.ai/api/v1/",
+                                      "llm_api_key": "sk-secret"})
+    url, headers, info = core._llm_probe()
+    assert url == "https://openrouter.ai/api/v1/models"
+    assert headers == {"Authorization": "Bearer sk-secret"}
+    assert info == {"provider": "openai", "model": core.CFG["model"],
+                    "endpoint": "https://openrouter.ai/api/v1", "key_set": True}
+    assert "sk-secret" not in str(info)
 
 
 def test_metrics(client):
@@ -1283,3 +1299,179 @@ def test_dynamic_tool_synced_after_startup_shows_card_once(client, monkeypatch):
         assert ex2["status"] == "done"                        # auto_approve now applies
     finally:
         core.POLICY["auto_approve"] = []
+
+
+def test_fog_push_is_slim_and_full_node_is_one_get_away(client):
+    """The Silent Hill trick: the WS state push renders only what the canvas
+    shows (shape/state/labels + a result char-count) and the fog hides the
+    payload — a research run's push went ~200KB -> ~5KB. The full node (args,
+    result) is fetched on demand when the detail card / output modal reads it."""
+    run_id = client.post("/runs", json={"nodes": [
+        {"id": "a", "intent": "gather", "tool": "shell",
+         "args": {"cmd": "true"}, "success_predicate": "ok"},
+        {"id": "b", "intent": "answer", "tool": "shell",
+         "args": {"cmd": "true"}, "success_predicate": "ok"}]}).json()["run_id"]
+    fat = {"results": [{"title": "t", "url": "https://u", "page_text": "x" * 5000}]}
+    ids = []
+    for result in (fat, {"text": "y" * 123}):
+        nid = client.post("/claim", json={"agent_id": "fog"}).json()["node"]["id"]
+        ids.append(nid)
+        assert client.post(f"/runs/{run_id}/nodes/{nid}/result",
+                           json={"state": "DONE", "result": result}).status_code == 200
+    fog = core._canvas_node(core.RUNS[run_id]["nodes"][ids[0]])
+    assert fog["has_result"] and fog["result_chars"] == 0     # dump, no text field
+    assert "result" not in fog and "args" not in fog          # the fog itself
+    assert "page_text" not in str(fog) and "xxxx" not in str(fog)
+    fog = core._canvas_node(core.RUNS[run_id]["nodes"][ids[1]])
+    assert fog["result_chars"] == 123                         # sort key for headText
+    # on demand: the full node carries what the fog hides
+    full = client.get(f"/runs/{run_id}/nodes/{ids[1]}").json()
+    assert full["result"] == {"text": "y" * 123}
+    assert full["args"] == {"cmd": "true"}
+    assert client.get(f"/runs/{run_id}/nodes/nope").status_code == 404
+    # get_run stays a superset (tests/template tooling still read results there)
+    run = client.get(f"/runs/{run_id}").json()
+    assert run["nodes"][ids[0]]["result"] == fat
+    assert run["nodes"][ids[1]]["has_result"]
+    assert run["nodes"][ids[1]]["result_chars"] == 123
+
+
+def test_claim_sweep_is_one_approvals_query(client, monkeypatch):
+    """The sweep asked the approvals table once per active run (and the claim
+    poll runs every second per agent); one query now covers every run in the
+    sweep — the pending sets ride along into push_state too."""
+    for i in range(3):
+        client.post("/runs", json={"nodes": [
+            {"id": f"n{i}", "intent": "t", "tool": "shell",
+             "args": {"cmd": "true"}, "success_predicate": "ok"}]})
+    calls: list[int] = []
+    real = core.store.approvals
+
+    def counted(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(core.store, "approvals", counted)
+    got = client.post("/claim", json={"agent_id": "sweep"}).json()
+    assert got["node"]["id"] in ("n0", "n1", "n2")
+    assert len(calls) == 1, f"sweep made {len(calls)} approvals queries, want 1"
+
+
+def test_http_pool_reuses_one_client_per_loop():
+    """One keep-alive pool per event loop instead of a fresh AsyncClient (and a
+    TCP handshake) per sandbox/ollama call. Keyed by loop: TestClient spins a
+    fresh loop per request, and an httpx pool binds to its loop."""
+    import asyncio
+
+    async def twice():
+        return core._http() is core._http()
+
+    assert asyncio.run(twice())
+
+
+def test_capability_gap_composes_a_tool_and_the_plan_adapts(client, monkeypatch):
+    """Self-composition: a plan naming a tool the registry lacks is a capability
+    gap, not a rejection — the LLM composes the skill (once per capability), the
+    sandbox files it through /create_skill, and the decomposition validates
+    exactly as the planner wrote it."""
+    from harness.models import SkillIn
+    composed = []
+
+    def fake_compose(gap, cfg):
+        composed.append(gap)
+        return SkillIn(name=gap["tool"], desc="extract text from a PDF",
+                       required=["path"], cmd="pdftotext {path} -")
+
+    async def fake_post(path, payload):
+        return {"created": payload["name"]}
+
+    async def fake_get(path):
+        return {"tools": {"pdf_extract": {"file": "pdf_extract.py",
+                                          "desc": "extract text from a PDF",
+                                          "required": ["path"]}}}
+
+    monkeypatch.setattr(core.evolve, "compose_skill", fake_compose)
+    monkeypatch.setattr(core, "_sandbox_post", fake_post)
+    monkeypatch.setattr(core, "_sandbox_get", fake_get)
+    run_id = client.post("/runs", json={"intent": "digest the report PDF", "nodes": [
+        {"id": "root", "intent": "digest the report PDF"}]}).json()["run_id"]
+    ok = client.post(f"/runs/{run_id}/nodes/root/decompose", json={"children": [
+        {"intent": "extract the report text", "tool": "pdf_extract",
+         "args": {"path": "report.pdf"}, "deps": [], "success_predicate": "text extracted"},
+        {"intent": "extract the appendix tables", "tool": "pdf_extract",
+         "args": {"path": "appendix.pdf"}, "deps": [], "success_predicate": "tables out"}]})
+    assert ok.status_code == 200, ok.text
+    assert client.get("/tools").json()["tools"]["pdf_extract"]["dynamic"]
+    run = client.get(f"/runs/{run_id}").json()
+    assert run["nodes"]["root.1"]["tool"] == "pdf_extract"   # the plan, accepted as written
+    assert run["nodes"]["root.2"]["tool"] == "pdf_extract"
+    assert len(composed) == 1                                # one compose per capability
+    assert composed[0]["intent"] == "extract the report text"
+
+
+def test_composed_tool_first_use_stays_gated_and_policy_can_veto(client, monkeypatch):
+    """Growth keeps its trust boundary: a composed tool lands 'unvetted', so its
+    FIRST execution parks the human approval card instead of running. And the
+    policy switch turns composition off entirely (old hard failure)."""
+    from harness.models import SkillIn
+
+    async def fake_post(path, payload):
+        return {"created": payload["name"]}
+
+    async def fake_get(path):
+        return {"tools": {"chart_render": {"file": "chart_render.py",
+                                           "desc": "render a chart",
+                                           "required": ["data"]}}}
+
+    monkeypatch.setattr(core, "_sandbox_post", fake_post)
+    monkeypatch.setattr(core, "_sandbox_get", fake_get)
+    monkeypatch.setattr(core.evolve, "compose_skill",
+                        lambda gap, cfg: SkillIn(name=gap["tool"], desc="render a chart",
+                                                 required=["data"], cmd="plot {data}"))
+    run_id = client.post("/runs", json={"nodes": [
+        {"id": "n", "intent": "render the chart", "tool": "shell",
+         "args": {"cmd": "true"}, "success_predicate": "ok"}]}).json()["run_id"]
+    assert client.post("/claim", json={"agent_id": "t"}).json()["node"]["id"] == "n"
+    ex = client.post(f"/runs/{run_id}/exec", json={
+        "node_id": "n", "tool": "chart_render", "args": {"data": "d.csv"}}).json()
+    assert ex["status"] == "pending"
+    assert client.get(f"/exec/{ex['exec_id']}").json()["status"] == "pending"
+    assert client.get("/tools").json()["tools"]["chart_render"]["unvetted"] is True
+    core.POLICY["auto_compose"] = False
+    try:
+        r = client.post(f"/runs/{run_id}/exec", json={
+            "node_id": "n", "tool": "no_such_tool", "args": {}})
+        assert r.status_code == 400 and "unknown tool" in r.json()["detail"]
+    finally:
+        core.POLICY["auto_compose"] = True
+
+
+def test_finished_run_teaches_the_next_plan(client):
+    """Self-evolution: a finished run distills into one lesson, and the next plan
+    for a similar task carries the relevant ones on its decompose claim — plans
+    adapt instead of restarting from zero. Exec claims skip the lookup."""
+    rid = client.post("/runs", json={
+        "intent": "compare vLLM vs TGI serving costs",
+        "nodes": [{"id": "root", "intent": "compare vLLM vs TGI serving costs",
+                   "tool": "web_search", "args": {"query": "vLLM TGI costs"},
+                   "success_predicate": "hits"}]}).json()["run_id"]
+    assert client.post("/claim", json={"agent_id": "t"}).json()["node"]["id"] == "root"
+    client.post(f"/runs/{rid}/nodes/root/result",
+                json={"state": "DONE", "result": {"text": "answer", "results": []}})
+    rows = client.get("/lessons").json()["lessons"]
+    assert len(rows) == 1 and rows[0]["outcome"] == "answered"
+    assert "web_search ok×1" in rows[0]["detail"]
+    rid2 = client.post("/runs", json={
+        "intent": "compare vLLM vs TGI for production"}).json()["run_id"]
+    c = client.post("/claim", json={"agent_id": "t2"}).json()
+    assert c["node"]["id"] == "root" and c["node"]["tool"] is None
+    assert "vLLM vs TGI" in c["context"]["lessons"]
+    assert "web_search ok×1" in c["context"]["lessons"]
+    # ...and the tool track record rides along so the plan prefers proven tools
+    assert "web_search: 1 ok / 0 failed" in c["context"]["tool_stats"]
+    rid3 = client.post("/runs", json={"nodes": [
+        {"id": "n", "intent": "local work", "tool": "shell", "args": {"cmd": "true"},
+         "success_predicate": "ok"}]}).json()["run_id"]
+    c3 = client.post("/claim", json={"agent_id": "t3"}).json()
+    assert c3["context"]["lessons"] == ""
+    assert c3["context"]["tool_stats"] == ""

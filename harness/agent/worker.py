@@ -147,7 +147,7 @@ class Agent(PlannerMixin, WriterMixin, JudgeMixin, BaseAgent):
         """Claim loop: poll core for ready work forever; back off on errors."""
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
         print(f"[{AGENT_ID}] polling {base.CORE} "
-              f"(ollama={base.CFG['ollama_url']} model={base.CFG['model']})")
+              f"(llm={self.llm.endpoint} model={base.CFG['model']})")
         while True:
             try:
                 claim = self.http.post("/claim", json={"agent_id": AGENT_ID}).json()

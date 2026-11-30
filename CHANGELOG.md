@@ -7,6 +7,77 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Self-evolution: composed capabilities + cross-run lessons (`evolve.py`)** —
+  the harness now adapts and grows as intents change. (1) *Self-composing*: a
+  plan or exec naming a tool the registry lacks is a capability GAP, not a
+  rejection — the LLM composes a declarative skill (desc/args/shell template)
+  for it, the sandbox files it through the ordinary `/create_skill` path, and
+  the plan validates exactly as written (`auto_compose` policy, at most one
+  compose per capability per run; a composed tool lands *unvetted* so its first
+  execution still parks the human approval card). (2) *Self-evolving*: every
+  finished run distills into one lesson (which tools worked, which failed, with
+  an example failure) persisted in a new `lessons` table; the next plan for a
+  similar task carries the relevant lessons in its decomposition prompt
+  (`GET /lessons` shows the memory). (3) *Tool track record*: every finished run
+  also folds its per-tool outcomes into a cross-run tally (ok/failed counts +
+  last failure reason, `tool_stats` table) which decomposition claims carry into
+  the planner prompt — as the registry grows, plans prefer proven capabilities
+  and treat a failing one (e.g. a composed skill that never worked) as "needs a
+  different approach", not a retry. Decompose and exec both route gaps through
+  `core._compose_gaps`; `report` records lessons + stats; exec claims skip the
+  memory lookups entirely.
+
+- **Resource fog + pooled HTTP (`core.py`, `sandbox.py`, UI)** — the three
+  roadmap performance wins. (1) The WebSocket state push now carries the canvas
+  view per node (shape/state/labels + `has_result`/`result_chars`) and never
+  result payloads; the detail card, args editor and output modal fetch the full
+  node on demand (`GET /runs/{id}/nodes/{nid}`). Measured on a 15-node research
+  run: **135KB → 4.2KB per push (32×, 96.9%)** — `model_dump` no longer walks
+  page-text on every state change. (2) The claim sweep makes **one** pending-
+  approvals query for all active runs (was one per run, every poll) and one pass
+  over each run's nodes (lease requeue + work check merged). (3) Core's
+  sandbox/ollama calls (incl. the UI file proxy) share one keep-alive `httpx`
+  pool per event loop, and the sandbox's web tools share one sync client across
+  the per-hit page fan-out — no fresh TCP handshake per call.
+
+- **Better decomposition, guaranteed-valid plan wiring
+  (`harness/agent/planning.py`)**: sibling deps the planner declares are wired
+  topologically — a dep pointing at a *later* sibling now reorders the child
+  list (edge preserved) instead of killing the whole plan (core rejects forward
+  indices; live T3: 'cannot decompose' x3 → 1-node run), sibling cycles drop
+  only the closing edge, and the Neighbors/Known ids the decompose prompt
+  invites survive as real cross-branch information edges — kept only when they
+  resolve to a run node, so an unknown id can never fail the plan. Near-duplicate
+  children ('search pruning methods' twice) merge deterministically (first twin
+  wins, absorbs its twin's deps, sibling indices remapped): the prompt's
+  non-overlap rule is now enforced in shaping, not just preached, and the sink
+  keeps its Known-id deps through the 'deps = all siblings' rewiring.
+
+- **code-server in the stack (`compose.yaml`)**: browser VS Code with
+  `/home/jgafur` bind-mounted, so you can program and edit/access your files
+  from anywhere on the tailnet (`http://100.92.15.11:8443`, password auth via
+  `CODE_SERVER_PASSWORD` in `.env`, required). Bound loopback + tailnet like
+  core; settings/extensions persist in `~/.config/code-server` and
+  `~/.local/share/code-server`.
+
+- **BYOK — bring your own API key (`harness/llm.py`)**: any OpenAI-compatible
+  `/chat/completions` endpoint (OpenAI, OpenRouter, Groq, DeepSeek, Together,
+  xAI, vLLM, llama.cpp server, …) can serve the mesh instead of local Ollama —
+  set `LLM_PROVIDER=openai`, `LLM_BASE_URL`, `LLM_API_KEY` (or the standard
+  `OPENAI_API_KEY`/`OPENAI_BASE_URL` fallbacks) plus a hosted `MODEL`.
+  Same chat/chat_json/repair-loop interface as the Ollama client (schema →
+  `response_format`, bounded JSON generations), and 5xx/429 from the endpoint
+  triages as infra (lease requeue) instead of burning a node's repairs. The
+  key travels only in outbound auth headers — never logged, never returned by
+  the API (`/health` reports `key_set`).
+- **Breaks & waiting nodes visible at a glance**: broken nodes
+  (failed/blocked/escalated) get a badge and a tinted card and red-dash the
+  wires they break downstream; waiting nodes show ⏳. A header chip counts
+  breaks/waiting across all runs and click-jumps through them (centers the
+  node and opens its inspector), run tabs carry a ⛔ count, and the node
+  inspector's new *why* row names exactly which deps/children a node waits on
+  or which downstream nodes it is breaking.
+
 - **Ensemble coordination (`harness/ensemble.py`)**: sampling → debate →
   voting over several attempts at the same node. Per-run params `samples`
   (1–5) and `debate_rounds` (0–3): llm-writer synthesis draws K drafts,
@@ -57,7 +128,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Escalation now collapses dead branches** (`core._collapse_dead_branch`):
+- **UI text is legible: rem type scale** (`static/index.html`): every HTML
+  font size now derives from `--fs-*` tokens, raised across the board (body
+  13→15px, hard floor 12px — the 9–10px labels are gone; log/inspector 11.5→13px,
+  DAG node text 11→13px with taller/wider node boxes so nothing clips). The
+  settings "font size" control (12–22px, default 16) now sets the root size and
+  scales the entire UI; before, hard-coded px sizes ignored it. Stale saved
+  settings from the old scale are discarded once (`v:2` marker).
+- **`harness/core.py` restructured into classes**: `ToolCache` (TTL/LRU memo
+  for idempotent read tools), `AgentRegistry` (heartbeat/position/phase),
+  `EventBus` (WebSocket fan-out + event log) and `RunBook` (run lifecycle:
+  settle/collapse/fail cascades, lease + budget governance, decompose
+  application, state push). Routes are thin adapters; behavior and HTTP API
+  unchanged. The testing seams survive (`core.store`, `core.RUNS`,
+  `core._exec_tool`, `core._build_children`); `core.AGENTS` became
+  `core.agents` (registry instance). Ruff (`E/F/I/UP`) is clean.
+- **Escalation now collapses dead branches** (`RunBook.collapse_dead_branch`):
   a WAITING parent whose children all went terminal can never settle
   (settle requires all-DONE) — it escalates too, bubbling to the root, so
   a failed branch ends the run honestly instead of leaving unclaimable

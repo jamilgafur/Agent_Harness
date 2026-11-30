@@ -17,7 +17,7 @@ def client(tmp_path):
     core.POLICY["claim_lease_seconds"] = 120
     core.store = core.Store(tmp_path / "t.db")
     core.RUNS.clear()
-    core.AGENTS.clear()
+    core.agents.clear()
     return TestClient(core.app)
 
 

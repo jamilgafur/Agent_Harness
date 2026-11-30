@@ -1,5 +1,9 @@
 ollama_url = "http://ollama:11434"
 model = "qwen2.5:3b"
+# --- BYOK: any OpenAI-compatible /chat/completions endpoint instead of ollama ---
+# llm_provider = "openai"                    # "ollama" (default) | "openai"
+# llm_base_url = "https://openrouter.ai/api/v1"
+# llm_api_key = "sk-..."                     # prefer LLM_API_KEY in the environment
 core_url = "http://core:8000"
 sandbox_url = "http://sandbox:8001"
 workspace = "/workspace"

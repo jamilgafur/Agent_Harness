@@ -1,11 +1,15 @@
-"""Ollama client with JSON-mode and a repair round-trip.
+"""LLM clients with JSON-mode and a repair round-trip.
 
 Small local models mangle JSON; this is the single failure isolation point.
+Two backends, one interface (chat/chat_json/ping): `LLM` talks to Ollama,
+`OpenAICompatLLM` talks to any OpenAI-compatible /chat/completions endpoint
+with your own API key (BYOK). `make_llm(cfg)` picks between them.
 """
 import json
 import os
 from typing import Any
 
+import httpx
 import ollama
 
 # Bound structured replies (decompose/judge): a runaway JSON generation on a
@@ -14,10 +18,21 @@ import ollama
 JSON_NUM_PREDICT = int(os.environ.get("LLM_JSON_NUM_PREDICT", "768"))
 
 
+class LLMAPIError(RuntimeError):
+    """Non-2xx from a hosted LLM endpoint. `status_code` drives the agent's
+    infra-vs-node triage (_llm_down): 5xx/429 release the node for a lease
+    requeue instead of burning its repair attempts."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(f"HTTP {status_code}: {detail[:300]}")
+        self.status_code = status_code
+
+
 class LLM:
     def __init__(self, url: str, model: str, timeout: float = 300.0):
         self.client = ollama.Client(host=url, timeout=timeout)
         self.model = model
+        self.endpoint = url
         self.calls = 0
 
     def chat(self, system: str, prompt: str, json_mode: bool = True,
@@ -78,3 +93,58 @@ class LLM:
         t = time.time()
         self.chat("Reply with the single word: ok", "ping", json_mode=False)
         return time.time() - t
+
+
+class OpenAICompatLLM(LLM):
+    """BYOK backend: any OpenAI-compatible /chat/completions endpoint (OpenAI,
+    OpenRouter, Groq, DeepSeek, Together, xAI, vLLM, llama.cpp server, ...).
+    Same interface as the Ollama client — repair loop and ensembles are shared.
+    shortcut: response_format is always sent (json_object / json_schema); an
+    endpoint that rejects it fails the call loudly — upgrade with a no-format
+    fallback if such a provider shows up."""
+
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 300.0):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.endpoint = self.base_url
+        self.calls = 0
+        self.client = httpx.Client(timeout=timeout, headers=(
+            {"Authorization": f"Bearer {api_key}"} if api_key else {}))
+
+    def chat(self, system: str, prompt: str, json_mode: bool = True,
+             model: str = "", temperature: float | None = None,
+             schema: dict[str, Any] | None = None,
+             num_predict: int = 0) -> str:
+        self.calls += 1
+        body: dict[str, Any] = {
+            "model": model or self.model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": prompt}],
+        }
+        if json_mode:
+            body["response_format"] = (
+                {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+                if schema else {"type": "json_object"})
+        if temperature is not None:
+            body["temperature"] = temperature
+        if num_predict > 0:
+            body["max_tokens"] = num_predict
+        r = self.client.post(self.base_url + "/chat/completions", json=body)
+        if r.status_code != 200:
+            raise LLMAPIError(r.status_code, r.text)
+        data = r.json()
+        return (data["choices"][0]["message"]["content"] or "")
+
+
+def make_llm(cfg: dict[str, Any]) -> LLM:
+    """Pick the backend from config (harness.toml / env): an API key or base URL
+    (or llm_provider="openai") selects the BYOK endpoint, anything else keeps
+    the local Ollama default."""
+    provider = str(cfg.get("llm_provider") or "ollama").lower()
+    key = cfg.get("llm_api_key") or ""
+    base = str(cfg.get("llm_base_url") or "").rstrip("/")
+    if provider == "openai" or key or base:
+        return OpenAICompatLLM(base or "https://api.openai.com/v1", key,
+                               cfg["model"])
+    return LLM(cfg["ollama_url"], cfg["model"])

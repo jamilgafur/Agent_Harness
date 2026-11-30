@@ -465,8 +465,11 @@ you'd actually change. `HARNESS_CONFIG` overrides any config/policy key as JSON.
 | Variable | Default | Where | What |
 |---|---|---|---|
 | `PORT` | `8100` | core | Host port for UI/API (bound to `127.0.0.1`) |
-| `MODEL` | `qwen2.5:3b` | core, agent, ollama | Ollama model name |
+| `MODEL` | `qwen2.5:3b` | core, agent, ollama | Ollama model name (or the hosted model name with BYOK) |
 | `OLLAMA_URL` | `http://ollama:11434` | core, agent | Any Ollama endpoint (remote GPU box supported) |
+| `LLM_PROVIDER` | `ollama` | core, agent | `openai` = BYOK: any OpenAI-compatible endpoint |
+| `LLM_BASE_URL` | — | core, agent | BYOK endpoint, e.g. `https://openrouter.ai/api/v1` |
+| `LLM_API_KEY` | — | core, agent | BYOK key (`OPENAI_API_KEY` / `OPENAI_BASE_URL` work as fallbacks) |
 | `SEARX_URL` | `http://host.docker.internal:8095` | sandbox | SearXNG for `web_search` |
 | `HARNESS_CONFIG` | — | core, agent | JSON override of any config/policy key |
 | `COMPOSE_PROFILES` | — | host | `local-ollama` to bundle a GPU ollama |
@@ -475,6 +478,28 @@ you'd actually change. `HARNESS_CONFIG` overrides any config/policy key as JSON.
 | `OLLAMA_MAX_QUEUE` | `8` | ollama | Excess requests 503 fast (protects a single-slot runner) |
 | `LLM_JSON_NUM_PREDICT` | `768` | agent | Token cap for structured (JSON) replies |
 | `OLLAMA_NUM_CTX` | `4096` | ollama | Context window budget |
+
+### Bring your own key (BYOK)
+
+Local Ollama is the default; to run on a hosted model instead, set an API key
+and (usually) a base URL — in `.env`, `harness.toml`, or `HARNESS_CONFIG`:
+
+```bash
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://openrouter.ai/api/v1   # omit for api.openai.com/v1
+LLM_API_KEY=sk-...
+MODEL=openai/gpt-4o-mini                    # the hosted model name
+docker compose up -d
+```
+
+Any OpenAI-compatible `/chat/completions` endpoint works (OpenAI, OpenRouter,
+Groq, DeepSeek, Together, xAI, vLLM, llama.cpp server, …). The key is used only
+in outbound `Authorization` headers — never logged, never returned by the API
+(`/health` reports `key_set: true|false`). Structured replies use the
+endpoint's `response_format` (JSON mode / json schema), so the endpoint must
+accept that field. Runs can still override `MODEL` per run
+(`PUT /runs/{id}/config` params), e.g. to mix a cheap planner with a strong
+writer. The UI header chip shows which provider serves the mesh.
 
 ## API (REST + WebSocket)
 
@@ -572,6 +597,12 @@ docker run --rm -v "$PWD":/app -w /app harness:latest sh -c "pip install -q ruff
 docker compose up -d --build
 ```
 
+- **code-server (browser VS Code):** `docker compose up -d code-server` serves
+  VS Code at `http://100.92.15.11:8443` (loopback + tailnet only) with
+  `/home/jgafur` bind-mounted — edit and run against the real home dir from
+  anywhere. Password is `CODE_SERVER_PASSWORD` in `.env`; settings and
+  extensions persist in `~/.config/code-server` and `~/.local/share/code-server`.
+
 - Python 3.12 (3.9–3.10 still import cleanly via the `tomllib` fallback in
   `config.py`, but 3.12 is the supported target).
 - `ruff.toml` configures lint (`E/F/I/UP`); keep `ruff check harness tests`
@@ -583,8 +614,10 @@ docker compose up -d --build
 
 - `harness/models.py` — node/state/patch models, policy defaults
 - `harness/graph.py` — DAG validation, atomic patches, ready set, lint
-- `harness/core.py` — FastAPI: claim (Algorithm-2 routing), exec + approvals,
-  budget governor, WS, static UI
+- `harness/core.py` — FastAPI adapters over four state classes: `ToolCache`
+  (memoized read tools), `AgentRegistry` (heartbeat/position/phase),
+  `EventBus` (WS fan-out + event log), `RunBook` (run lifecycle, claim
+  (Algorithm-2 routing), exec + approvals, budget governor, static UI)
 - `harness/store.py` — SQLite: WAL-journaled, zlib-compressed run snapshots;
   approvals; capped event log
 - `harness/agent/` — the worker, split by duty: `base.py` (transport,

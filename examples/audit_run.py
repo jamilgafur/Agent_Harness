@@ -223,7 +223,7 @@ def run_audit(interactive: bool = False, live: bool = False) -> dict:
     core.store = core.Store(Path(tempfile.mkdtemp(prefix="harness-audit-")) / "audit.db",
                             event_cap=500)
     core.RUNS.clear()
-    core.AGENTS.clear()
+    core.agents.clear()
     # demo policy: the human gates evidence gathering (web_search NOT auto-approved),
     # everything read-only + the virtual writer runs free
     core.POLICY.update({"confirm_actions": True, "max_repairs": 3, "approve_dag_edits": False,
