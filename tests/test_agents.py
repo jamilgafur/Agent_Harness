@@ -1,11 +1,12 @@
 """Agent layer: leases, stale reports, redirect, patch approvals, heartbeats, events."""
+import asyncio
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 import harness.core as core
-from harness.models import NodeState
+from harness.models import DecisionIn, Node, NodeState
 
 
 @pytest.fixture()
@@ -57,17 +58,16 @@ def test_lease_skips_nodes_with_pending_approval(client, monkeypatch):
     assert core.RUNS[run_id]["nodes"]["w"].state == NodeState.RUNNING
 
 
-def test_stale_report_rejected(client):
+def test_report_taken_once_then_stale_rejected(client):
+    # one report per claim is accepted; anything after it is 409 "stale"
     run_id = abstract_run(client)
     client.post("/claim", json={"agent_id": "a1"})
     core.RUNS[run_id]["nodes"]["root"].claimed_at = time.time() - 999
     client.post("/claim", json={"agent_id": "a2"})  # requeues, a2 now owns it
-    stale = client.post(f"/runs/{run_id}/nodes/root/result", json={"state": "FAILED"})
-    assert stale.status_code == 200  # a1's report is for the CURRENT claim... no:
-    # a1 never marked anything; a2 owns the claim, so a report is accepted once
+    first = client.post(f"/runs/{run_id}/nodes/root/result", json={"state": "FAILED"})
+    assert first.status_code == 200
     dupe = client.post(f"/runs/{run_id}/nodes/root/result",
                        json={"state": "FAILED", "hint": "late"})
-    # node left RUNNING after first failure? max_repairs=2 -> REPAIRING, second report stale
     assert dupe.status_code == 409 and "stale" in dupe.json()["detail"]
 
 
@@ -159,6 +159,20 @@ def test_heartbeat_registry_and_events_persist(client):
     assert "run" in kinds and "task" in kinds
 
 
+def test_dead_agents_are_pruned_and_health_counts_alive(client):
+    """Agent containers restart under new ids: entries unseen for PRUNE_S are
+    dropped, and /health reports ALIVE agents (plus a since-start total) — the
+    old lifetime counter showed every id ever seen ('157 agents')."""
+    core.agents.clear()
+    core.agents.seen("fresh")
+    core.agents._agents["ancient"] = {"last_seen": 0.0, "run_id": "",
+                                      "node_id": "", "phase": ""}
+    agents = client.get("/agents").json()
+    assert "fresh" in agents and "ancient" not in agents
+    h = client.get("/health").json()
+    assert h["agents"] == 1 and h["agents_seen"] == 1
+
+
 def test_alg2_visited_agent_avoidance(client):
     r = client.post("/runs", json={"nodes": [
         {"id": "x", "intent": "task x", "tool": "write_file",
@@ -201,3 +215,40 @@ def test_delete_run_and_policy_edit(client):
     core.POLICY["max_agents"] = 2
     core.POLICY["approve_dag_edits"] = False
     core.POLICY["max_depth"] = core.DEFAULT_MAX_DEPTH
+
+
+def test_two_decisions_on_one_card_run_the_tool_once(tmp_path, monkeypatch):
+    """Double-click (or a second tab) on approve: both decisions used to pass
+    the pending check before either executed, so the mutation ran twice."""
+    core.store = core.Store(tmp_path / "t.db")
+    core.RUNS.clear()
+    run = {"id": "r1", "created": time.time(), "intent": "x", "phase": "executing",
+           "nodes": {"root": Node(id="root", intent="do", tool="shell",
+                                 args={"cmd": "echo hi"}, success_predicate="ok",
+                                 state=NodeState.RUNNING, attempts=1)},
+           "constraints": [], "prompts": {}, "params": {},
+           "stats": {"llm_calls": 0, "execs": 0, "approvals": 0, "patches": 0}}
+    core.RUNS["r1"] = run
+    core.store.save_run(run)
+    core.store.save_approval({"id": "ap1", "run_id": "r1", "node_id": "root",
+                              "kind": "exec", "tool": "shell", "args": {"cmd": "echo hi"},
+                              "attempts": 1, "status": "pending", "result": None,
+                              "created": time.time()})
+    executed = []
+
+    async def slow_exec(tool, args):      # the await where the 2nd decision used to slip in
+        executed.append(args)
+        await asyncio.sleep(0.05)
+        return {"rc": 0, "stdout": "ok"}
+
+    monkeypatch.setattr(core, "_exec_tool", slow_exec)
+
+    async def race():
+        return await asyncio.gather(
+            core.decide("ap1", DecisionIn(decision="approve")),
+            core.decide("ap1", DecisionIn(decision="approve")),
+            return_exceptions=True)
+
+    res = asyncio.run(race())
+    assert len(executed) == 1                                  # tool ran exactly once
+    assert sum(1 for r in res if isinstance(r, Exception)) == 1  # the loser got 409

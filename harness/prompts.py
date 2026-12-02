@@ -18,6 +18,10 @@ DEFAULT_PROMPTS: dict[str, str] = {
   Order your list so every dep points to an earlier sibling.
 - "llm" is a virtual writer: it receives its deps' results as material and writes the prose.
   Gather with the available tools first; never answer from memory.
+- When the task creates software (an app, script, tool, game, service), its deliverable
+  is FILES: plan write_file children carrying complete file contents, every path under
+  one directory named after the software, and end with a shell child that runs the code.
+  Prose alone is never the deliverable for such a task.
 Keep the parent task's qualifiers in every tool call you phrase. If Neighbors or Known
 material are listed, complement what exists — never duplicate it.""",
     "synthesize": """You write grounded, specific answers using ONLY the material provided

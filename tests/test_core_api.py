@@ -352,6 +352,32 @@ def test_workspace_proxy(client, monkeypatch):
     assert client.get("/workspace/file?path=paper.md").json()["entries"] is not None
 
 
+def test_workspace_shell_proxy(client, monkeypatch):
+    """The console tab runs commands in the sandbox workspace: the proxy must
+    forward cmd/timeout, clamp the timeout, and refuse empty commands."""
+    class R:
+        def raise_for_status(self): pass
+        def json(self): return {"rc": 0, "stdout": "ok\n", "stderr": ""}
+
+    seen = []
+
+    class FakeClient:
+        def __init__(self, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def post(self, url, json=None, **kw):
+            seen.append((url, json))
+            return R()
+
+    monkeypatch.setattr(core, "_http", lambda: FakeClient())
+    r = client.post("/workspace/shell", json={"cmd": "ls", "timeout": 5})
+    assert r.json() == {"rc": 0, "stdout": "ok\n", "stderr": ""}
+    assert seen[-1] == (core.CFG["sandbox_url"] + "/shell", {"cmd": "ls", "timeout": 5})
+    client.post("/workspace/shell", json={"cmd": "ls", "timeout": 500})
+    assert seen[-1][1]["timeout"] == 60                      # clamped like the sandbox
+    assert client.post("/workspace/shell", json={"cmd": "  "}).status_code == 400
+
+
 def mk_loop_run(client, max_iterations=2):
     r = client.post("/runs", json={"nodes": [
         {"id": "L", "type": "loop", "intent": "refine the draft",
@@ -431,6 +457,22 @@ def test_budget_governor_decompose(client):
     assert r.status_code == 429 and "budget governor" in str(r.json())
     run = client.get(f"/runs/{run_id}").json()
     assert run["nodes"]["root"]["state"] == "ESCALATED" and run["active"] is False
+
+
+def test_termination_resolves_parked_approval_cards(client):
+    """A card nobody can act on must not sit in the UI's 'needs you' pile: when
+    the budget governor kills a run, its parked approvals get resolved."""
+    run_id = mk_template_run(client)
+    client.post("/claim", json={"agent_id": "t"})
+    ex = client.post(f"/runs/{run_id}/exec", json={
+        "node_id": "w", "tool": "write_file",
+        "args": {"path": "a.txt", "content": "hi"}}).json()
+    assert ex["status"] == "pending"
+    assert len(client.get("/approvals?status=pending").json()) == 1
+    core.POLICY["max_seconds"] = 0           # over budget on the next sweep
+    assert client.post("/claim", json={"agent_id": "t"}).json()["node"] is None
+    assert client.get("/approvals?status=pending").json() == []
+    assert [a["id"] for a in client.get("/approvals?status=stale").json()] == [ex["exec_id"]]
 
 
 def test_claim_hands_out_one_node_per_call(client):
@@ -744,6 +786,28 @@ def test_constraints_roundtrip_and_ride_the_claim_payload(client):
                       json={"constraints": [f"c{i}" for i in range(13)]}).status_code == 400
     assert client.put(f"/runs/{run_id}/constraints",
                       json={"constraints": []}).json()["constraints"] == []
+
+
+def test_replan_strips_deps_into_the_deleted_subtree(client):
+    """'Known material' wiring can make a child depend on a node in ANOTHER
+    branch. Re-planning that branch deletes the target — the dangling dep must
+    be dropped too, or ready_nodes KeyErrors and /claim 500s for EVERY run."""
+    run_id = client.post("/runs", json={"intent": "research x"}).json()["run_id"]
+    for i in (1, 2):
+        assert client.post(f"/runs/{run_id}/nodes",
+                           json={"intent": f"branch {i}", "parent": "root"}).status_code == 200
+    assert client.post(f"/runs/{run_id}/nodes/root.1/decompose", json={"children": [
+        {"intent": "gather a", "tool": "web_search", "args": {"query": "a"},
+         "success_predicate": "hits returned"}]}).status_code == 200
+    # root.2's child is wired onto root.1.1 — a node INSIDE branch 1
+    assert client.post(f"/runs/{run_id}/nodes/root.2/decompose", json={"children": [
+        {"intent": "use known material", "tool": "web_search", "args": {"query": "b"},
+         "deps": ["root.1.1"], "success_predicate": "hits returned"}]}).status_code == 200
+    # the user re-plans branch 1: its subtree (root.1.1) is deleted
+    assert client.post(f"/runs/{run_id}/nodes/root.1/replan").status_code == 200
+    run = client.get(f"/runs/{run_id}").json()
+    assert run["nodes"]["root.2.1"]["deps"] == []            # dangling ref dropped
+    assert client.post("/claim", json={"agent_id": "t"}).status_code == 200  # sweep survives
 
 
 def test_replan_breaks_down_further_during_planning(client):
@@ -1461,17 +1525,17 @@ def test_finished_run_teaches_the_next_plan(client):
     rows = client.get("/lessons").json()["lessons"]
     assert len(rows) == 1 and rows[0]["outcome"] == "answered"
     assert "web_search ok×1" in rows[0]["detail"]
-    rid2 = client.post("/runs", json={
-        "intent": "compare vLLM vs TGI for production"}).json()["run_id"]
+    client.post("/runs", json={
+        "intent": "compare vLLM vs TGI for production"}).json()
     c = client.post("/claim", json={"agent_id": "t2"}).json()
     assert c["node"]["id"] == "root" and c["node"]["tool"] is None
     assert "vLLM vs TGI" in c["context"]["lessons"]
     assert "web_search ok×1" in c["context"]["lessons"]
     # ...and the tool track record rides along so the plan prefers proven tools
     assert "web_search: 1 ok / 0 failed" in c["context"]["tool_stats"]
-    rid3 = client.post("/runs", json={"nodes": [
+    client.post("/runs", json={"nodes": [
         {"id": "n", "intent": "local work", "tool": "shell", "args": {"cmd": "true"},
-         "success_predicate": "ok"}]}).json()["run_id"]
+         "success_predicate": "ok"}]}).json()
     c3 = client.post("/claim", json={"agent_id": "t3"}).json()
     assert c3["context"]["lessons"] == ""
     assert c3["context"]["tool_stats"] == ""

@@ -34,6 +34,8 @@ class LLM:
         self.model = model
         self.endpoint = url
         self.calls = 0
+        self.tokens_in = 0     # measured usage from the provider's own counts
+        self.tokens_out = 0
 
     def chat(self, system: str, prompt: str, json_mode: bool = True,
              model: str = "", temperature: float | None = None,
@@ -60,6 +62,8 @@ class LLM:
                       {"role": "user", "content": prompt}],
             **kw,
         )
+        self.tokens_in += r.get("prompt_eval_count", 0) or 0
+        self.tokens_out += r.get("eval_count", 0) or 0
         return r["message"]["content"]
 
     def chat_json(self, system: str, prompt: str, repairs: int = 2,
@@ -87,13 +91,6 @@ class LLM:
         start = min([i for i in (text.find("{"), text.find("[")) if i >= 0], default=0)
         return text[start:]
 
-    def ping(self) -> float:
-        """Round-trip seconds for a trivial call — used by the agent autosizer."""
-        import time
-        t = time.time()
-        self.chat("Reply with the single word: ok", "ping", json_mode=False)
-        return time.time() - t
-
 
 class OpenAICompatLLM(LLM):
     """BYOK backend: any OpenAI-compatible /chat/completions endpoint (OpenAI,
@@ -109,6 +106,8 @@ class OpenAICompatLLM(LLM):
         self.model = model
         self.endpoint = self.base_url
         self.calls = 0
+        self.tokens_in = 0
+        self.tokens_out = 0
         self.client = httpx.Client(timeout=timeout, headers=(
             {"Authorization": f"Bearer {api_key}"} if api_key else {}))
 
@@ -134,6 +133,9 @@ class OpenAICompatLLM(LLM):
         if r.status_code != 200:
             raise LLMAPIError(r.status_code, r.text)
         data = r.json()
+        u = data.get("usage") or {}
+        self.tokens_in += u.get("prompt_tokens", 0) or 0
+        self.tokens_out += u.get("completion_tokens", 0) or 0
         return (data["choices"][0]["message"]["content"] or "")
 
 

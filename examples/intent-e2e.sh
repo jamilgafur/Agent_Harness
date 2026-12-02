@@ -156,7 +156,7 @@ wait_json() {  # wait_json <run> <python expr over r> <seconds>
 
 finish_gate() {  # finish_gate <run> — completion within EXEC_WAIT, else dump the wedge
   if wait_json "$1" 'not r["active"]' "$EXEC_WAIT"; then return 0; fi
-  report 1 "run finished in ${EXEC_WAIT}s (still active — unfinished nodes below)"
+  report 1 "run STILL ACTIVE after ${EXEC_WAIT}s — timed out waiting for it (unfinished nodes below)"
   api GET "/runs/$1" | python3 /dev/fd/3 3<<'PY'
 import json, sys
 for k, n in sorted(json.load(sys.stdin)["nodes"].items()):

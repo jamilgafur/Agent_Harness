@@ -11,6 +11,7 @@ import json
 import re
 from typing import Any
 
+from ..compress import squash_val
 from ..ensemble import Ensemble
 from ..graph import named_parts
 from ..prompts import resolve_params, resolve_prompt
@@ -70,6 +71,7 @@ def _material(inputs: dict[str, Any], limit: int = 6500) -> str:
     for nid, res in inputs.items():
         if res is None:
             continue
+        res = squash_val(res)   # log/JSON noise stays out of the model's context
         if isinstance(res, dict) and isinstance(res.get("results"), list):
             body = "\n".join(
                 f"- {x.get('title','')}: {x.get('url','')}\n  "

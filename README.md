@@ -57,6 +57,13 @@ UI: **http://localhost:8100** · Everything runs in Docker.
   default (samples=1, rounds=0 = exactly today's call pattern).
 - **Budget governor** — per-run caps (LLM calls, seconds, depth, nodes) that
   terminate a run (work kept) instead of letting it run away.
+- **Context stays small, output stays whole** — tool output is compressed
+  before it reaches any prompt (severity-safe log reduction and JSON row
+  crushing from headroom-style rules: error lines and tracebacks survive
+  verbatim); big outputs spill to `.spill/` files and come back as a small
+  reply plus a handle, and `read_file` pages any file line-wise
+  (`offset`/`limit`). Token usage is measured by the provider and totaled per
+  node and per run.
 - **Runs without any LLM** — template-DAG runs of auto-approved tools execute
   unaided (the offline acceptance test: 5/5 DONE in ~2s, 0 LLM calls).
 
@@ -73,6 +80,7 @@ UI: **http://localhost:8100** · Everything runs in Docker.
 ```sh
 git clone https://github.com/jamilgafur/Agent_Harness.git
 cd Agent_Harness
+cp .env.example .env               # compose needs CODE_SERVER_PASSWORD set (change it)
 docker compose up -d --build core sandbox agent        # + '--profile local-ollama up' for a bundled GPU ollama
 # open http://localhost:8100
 ```
@@ -598,8 +606,8 @@ docker compose up -d --build
 ```
 
 - **code-server (browser VS Code):** `docker compose up -d code-server` serves
-  VS Code at `http://100.92.15.11:8443` (loopback + tailnet only) with
-  `/home/jgafur` bind-mounted — edit and run against the real home dir from
+  VS Code at `http://<tailnet-ip>:8443` (loopback + tailnet only) with your
+  home dir bind-mounted — edit and run against the real home dir from
   anywhere. Password is `CODE_SERVER_PASSWORD` in `.env`; settings and
   extensions persist in `~/.config/code-server` and `~/.local/share/code-server`.
 

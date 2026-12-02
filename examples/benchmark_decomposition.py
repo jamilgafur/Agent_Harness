@@ -303,9 +303,9 @@ def report(rows: list[dict], model: str) -> str:
         cov = sum(r["covered"] for r in rs)
         tot = sum(r["total"] for r in rs)
         full = sum(1 for r in rs if r["covered"] == r["total"])
-        calls = sum(r["calls"] for r in rs) / len(rs)
-        secs = sum(r["seconds"] for r in rs) / len(rs)
-        return (f"| {arm} | {cov}/{tot} ({100 * cov // tot}%) | {full}/{len(rs)} | "
+        calls = sum(r["calls"] for r in rs) / (len(rs) or 1)   # --skip past the end: empty
+        secs = sum(r["seconds"] for r in rs) / (len(rs) or 1)
+        return (f"| {arm} | {cov}/{tot} ({100 * cov // tot if tot else 0}%) | {full}/{len(rs)} | "
                 f"{calls:.1f} | {secs:.1f} |")
 
     lines = [f"Model: {model}", "",

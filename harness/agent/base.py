@@ -116,6 +116,10 @@ class BaseAgent:
                 return st["result"]
             if st["status"] == "rejected":
                 return {"rc": -2, "stderr": "rejected by user"}
+            if st["status"] == "stale":
+                # core already refused to replay it (node moved on / run gone):
+                # waiting out APPROVAL_TIMEOUT on a dead card wedges the agent
+                return {"rc": -3, "stderr": "approval went stale — node moved on"}
 
     def exec_via_core(self, run_id: str, node: dict[str, Any]) -> dict[str, Any]:
         """Run a tool through the core's exec mediator (sandbox + approvals)."""
@@ -130,12 +134,21 @@ class BaseAgent:
         return self._wait(data["exec_id"])
 
     # ---------- terminal report ----------
+    _tok_mark = (0, 0)   # token counters at the previous report (per-node deltas)
+
     def report(self, run_id: str, node: dict[str, Any], state: str,
                result: Any = None, hint: str = "", before: int = 0) -> None:
-        """DONE/FAILED with the node's LLM-call delta (budget governor input).
+        """DONE/FAILED with the node's LLM-call delta (budget governor input)
+        and measured token usage (the provider's own counts, opencode-style).
         A 409 means the lease expired underneath us — the report is stale."""
+        tin = getattr(self.llm, "tokens_in", 0) - self._tok_mark[0]
+        tout = getattr(self.llm, "tokens_out", 0) - self._tok_mark[1]
+        self._tok_mark = (getattr(self.llm, "tokens_in", 0),
+                          getattr(self.llm, "tokens_out", 0))
         r = self.http.post(f"/runs/{run_id}/nodes/{node['id']}/result",
                            json={"state": state, "result": result, "hint": hint,
-                                 "llm_calls": self.llm.calls - before, "agent_id": AGENT_ID})
+                                 "llm_calls": self.llm.calls - before,
+                                 "tokens_in": tin, "tokens_out": tout,
+                                 "agent_id": AGENT_ID})
         if r.status_code == 409:
             print(f"[{AGENT_ID}] stale report for {node['id']} ignored (lease expired)")

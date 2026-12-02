@@ -62,6 +62,7 @@ from .models import (
     RedirectIn,
     ResultIn,
     RunIn,
+    ShellIn,
     SkillIn,
 )
 from .prompts import DEFAULT_PARAMS, PROMPT_KEYS, resolve_params
@@ -72,7 +73,9 @@ POLICY: dict[str, Any] = CFG["policy"]
 TOOLS: dict[str, dict[str, Any]] = {
     "shell": {"desc": "run a shell command in the shared sandbox workspace",
               "required": ["cmd"]},
-    "read_file": {"desc": "read a file from the workspace", "required": ["path"],
+    "read_file": {"desc": "read a workspace file (offset/limit pages big files "
+                          "line-wise — also reads the .spill/ full-output files)",
+                  "required": ["path"], "optional": ["offset", "limit"],
                   "check": "content", "ground": {"path": "{path}"}},
     "write_file": {"desc": "write a file in the workspace",
                    "required": ["path", "content"], "check": "bytes"},
@@ -110,17 +113,26 @@ def _http() -> httpx.AsyncClient:
 class AgentRegistry:
     """agent_id -> liveness/position/phase; in-memory on purpose (dead agents
     die with core). seen() records a heartbeat or a claim; public() adds the
-    age/alive view that /agents and the UI consume."""
+    age/alive view that /agents and the UI consume. Entries unseen for
+    PRUNE_S are dropped: agent containers restart under new ids, and keeping
+    every id ever seen turned the health chip into a lifetime counter."""
 
     STALE_S = 15       # heartbeat older than this -> agent shown dead
+    PRUNE_S = 600      # unseen this long -> the entry is gone for good
 
     def __init__(self) -> None:
         self._agents: dict[str, dict[str, Any]] = {}
+
+    def _prune(self) -> None:
+        cutoff = time.time() - self.PRUNE_S
+        for aid in [k for k, v in self._agents.items() if v["last_seen"] < cutoff]:
+            del self._agents[aid]
 
     def seen(self, agent_id: str, *, run_id: str = "", node_id: str = "",
              phase: str = "") -> None:
         self._agents[agent_id] = {"last_seen": time.time(), "run_id": run_id,
                                   "node_id": node_id, "phase": phase}
+        self._prune()
 
     def get(self, agent_id: str) -> dict[str, Any]:
         return self._agents.get(agent_id, {})
@@ -128,7 +140,13 @@ class AgentRegistry:
     def clear(self) -> None:
         self._agents.clear()
 
+    def alive(self) -> int:
+        now = time.time()
+        return sum(1 for a in self._agents.values()
+                   if now - a["last_seen"] < self.STALE_S)
+
     def public(self) -> dict[str, Any]:
+        self._prune()
         now = time.time()
         return {aid: {**a, "age": round(now - a["last_seen"], 1),
                       "alive": now - a["last_seen"] < self.STALE_S}
@@ -535,12 +553,15 @@ class RunBook:
                 self.collapse_dead_branch(run, nid)
 
     def terminate(self, run: dict[str, Any], reason: str) -> None:
-        """Governor stop: every live node ESCALATED -> run leaves the claimable set."""
+        """Governor stop: every live node ESCALATED -> run leaves the claimable
+        set. Its parked approval cards are resolved too — a card nobody can act
+        on must not sit in the UI's 'needs you' pile forever."""
         for n in run["nodes"].values():
             if n.state in (NodeState.PENDING, NodeState.RUNNING, NodeState.REPAIRING,
                            NodeState.WAITING):
                 n.state, n.hint = NodeState.ESCALATED, f"budget governor: {reason}"
                 n.claimed_at = 0.0
+        store.resolve_run_approvals(run["id"], "stale")
 
     def requeue_stale(self, run: dict[str, Any], pend: set | None = None) -> bool:
         """Lease sweep + work check in ONE pass over the run's nodes: RUNNING
@@ -695,7 +716,7 @@ async def health() -> dict[str, Any]:
     except Exception:
         pass
     return {"ok": True, "llm_ok": llm_ok, "llm": info, "runs": len(RUNS),
-            "agents": len(agents),
+            "agents": agents.alive(), "agents_seen": len(agents),
             "tool_cache": {"entries": len(tool_cache), **tool_cache.counters()}}
 
 
@@ -1186,6 +1207,11 @@ async def replan(run_id: str, nid: str) -> dict[str, Any]:
         n.state, n.tool, n.args, n.result, n.hint = NodeState.PENDING, None, {}, None, ""
         # same rule as apply_decompose: plannable NOW (tool deps wait for /go)
         n.deps = [d for d in n.deps if d in run["nodes"] and not run["nodes"][d].tool]
+        # a cross-branch dep (Known-material wiring) can point INTO the deleted
+        # subtree — a dangling dep KeyErrors ready_nodes and 500s /claim for
+        # EVERY run in the sweep, so strip it from every surviving node
+        for x in run["nodes"].values():
+            x.deps = [d for d in x.deps if d in run["nodes"]]
         store.save_run(run)
     await bus.event(run_id, "info", "plan", "user", "core",
                  f"replan: {nid} goes back to the planner ({len(kids)} descendants removed)")
@@ -1360,6 +1386,8 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
             # run's llm_calls budget (it 409s — nothing was credited)
             raise HTTPException(409, f"stale report: {nid} is {n.state.value}, not RUNNING")
         run["stats"]["llm_calls"] += body.llm_calls
+        run["stats"]["tokens_in"] = run["stats"].get("tokens_in", 0) + body.tokens_in
+        run["stats"]["tokens_out"] = run["stats"].get("tokens_out", 0) + body.tokens_out
         n.llm_calls += body.llm_calls
         n.claimed_at = 0.0
         if body.state == "DONE":
@@ -1544,13 +1572,29 @@ def approvals(status: str = "pending") -> list[dict[str, Any]]:
     return store.approvals(status)
 
 
+_DECIDING: set[str] = set()   # approvals mid-decision; see decide()
+
+
 @app.post("/approvals/{aid}")
 async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
     a = store.approval(aid)
     if not a:
         raise HTTPException(404, "unknown approval")
+    if aid in _DECIDING:
+        raise HTTPException(409, "already being decided")
     if a["status"] != "pending":
         raise HTTPException(409, f"already {a['status']}")
+    # reserve BEFORE the first await: two decisions on one card (double-click,
+    # second tab) otherwise both pass the check above and the tool runs twice.
+    # In-memory is enough — core is one process (see the module docstring).
+    _DECIDING.add(aid)
+    try:
+        return await _decide(aid, a, body)
+    finally:
+        _DECIDING.discard(aid)
+
+
+async def _decide(aid: str, a: dict[str, Any], body: DecisionIn) -> dict[str, Any]:
     run = RUNS.get(a["run_id"])
     approved = body.decision == "approve"
     if a["kind"] == "patch":
@@ -1655,7 +1699,9 @@ def metrics() -> dict[str, Any]:
         per_run[run["id"]] = {"latency_ms": latency_ms, "all_done": all_done,
                               "active": book.active(run), "frt_ms": frt_ms,
                               "max_depth": d, "nodes": len(nodes),
-                              "llm_calls": run["stats"]["llm_calls"]}
+                              "llm_calls": run["stats"]["llm_calls"],
+                              "tokens": run["stats"].get("tokens_in", 0)
+                                        + run["stats"].get("tokens_out", 0)}
     finished = [v for v in per_run.values() if not v["active"]]
     tsr = (round(100 * sum(1 for v in finished if v["all_done"]) / len(finished))
            if finished else None)
@@ -1674,7 +1720,7 @@ def metrics() -> dict[str, Any]:
     }
 
 
-# ---------- workspace proxy (read-only, for the UI files panel) ----------
+# ---------- workspace proxy (files + console for the UI dock) ----------
 @app.get("/workspace/files")
 async def ws_files(path: str = ".") -> dict[str, Any]:
     try:
@@ -1687,10 +1733,29 @@ async def ws_files(path: str = ".") -> dict[str, Any]:
 
 
 @app.get("/workspace/file")
-async def ws_file(path: str) -> dict[str, Any]:
+async def ws_file(path: str, offset: int = 0, limit: int = 0) -> dict[str, Any]:
     try:
-        r = await _http().post(CFG["sandbox_url"] + "/read_file", json={"path": path},
+        r = await _http().post(CFG["sandbox_url"] + "/read_file",
+                               json={"path": path, "offset": offset, "limit": limit},
                                timeout=10)
+        r.raise_for_status()
+        return r.json()
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(e.response.status_code, e.response.text[:200])
+    except Exception as e:
+        raise HTTPException(502, f"sandbox: {type(e).__name__}")
+
+
+@app.post("/workspace/shell")
+async def ws_shell(body: ShellIn) -> dict[str, Any]:
+    """Interactive console: run a command in the sandbox workspace — the same
+    one the agents write to — so a human can run and test what a run produced."""
+    if not body.cmd.strip():
+        raise HTTPException(400, "empty command")
+    t = min(max(body.timeout, 1), 60)      # sandbox caps at 60s too
+    try:
+        r = await _http().post(CFG["sandbox_url"] + "/shell",
+                               json={"cmd": body.cmd, "timeout": t}, timeout=t + 5)
         r.raise_for_status()
         return r.json()
     except httpx.HTTPStatusError as e:

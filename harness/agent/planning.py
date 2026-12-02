@@ -14,6 +14,7 @@ import json
 import re
 from typing import Any
 
+from ..compress import squash_val
 from ..ensemble import Ensemble
 from ..graph import _tokens, named_parts
 from ..prompts import DEFAULT_PARAMS, resolve_params, resolve_prompt
@@ -128,6 +129,42 @@ def _mutation_targets(intent: str) -> list[str]:
         if _MUTATE_RE.search((intent or "")[max(0, m.start() - 48):m.start()]):
             out.append(path)
     return out
+
+
+# a build intent ('create a python app …', 'build a snake game') is owed a
+# PROJECT: real files, not an essay. Closed verb class like _MUTATE_RE; 'write'
+# deliberately absent ('write a script for X' plans its own write child) and
+# 'rewrite' stays out (\b before 'write' never fires inside it).
+_BUILD_RE = re.compile(
+    r"\b(?:create|build|make|develop|implement|code)\b"
+    r".{0,60}?\b(?:app(?:lication)?|project|script|program|module|game|tool|"
+    r"service|api|site)\b", re.I)
+_NAMED_AFTER_RE = re.compile(r"\b(?:for|named|called)\s+(?:an?\s+|the\s+)?([\w-]+)",
+                             re.I)
+_BUILT_NOUN_RE = re.compile(
+    r"([\w-]+)\s+(?:app(?:lication)?|project|script|program|module|game|tool|"
+    r"service|api|site)\b", re.I)
+_SLUG_STOP = {"a", "an", "the", "python", "new", "simple", "small", "full",
+              "complete", "good", "nice", "web", "cli", "gui", "my", "this",
+              "that", "and", "or", "of", "to", "in", "on", "for", "basic",
+              "tiny", "little", "big", "test", "sample", "example"}
+
+
+def _project_slug(intent: str) -> str:
+    """Project directory for a build intent ('… for a calculator app' ->
+    'calculator', 'a todo list app' -> 'todo-list'), else 'app'."""
+    m = _NAMED_AFTER_RE.search(intent or "")
+    if m and m.group(1).lower() not in _SLUG_STOP:
+        return m.group(1).lower()
+    for m in reversed(list(_BUILT_NOUN_RE.finditer(intent or ""))):
+        w = m.group(1).lower()
+        if w in _SLUG_STOP:
+            continue
+        # a qualifier right before the name joins it ('a TODO LIST app')
+        prev = (intent[:m.start()].rstrip().rsplit(None, 1) or [""])[-1]
+        prev = prev.strip(".,;:!?()").lower()
+        return f"{prev}-{w}" if prev and prev not in _SLUG_STOP else w
+    return "app"
 
 
 def _norm_child(c: dict[str, Any], sink: str) -> dict[str, Any]:
@@ -416,10 +453,14 @@ class PlannerMixin:
                 {"intent": "answer the parent task from A and B", "tool": sink,
                  "deps": [0, 1], "success_predicate": "covers the parent task"}]}
             sys_p += f"\nExample using the available tools: {json.dumps(ex, separators=(',', ':'))}"
-        spec = "; ".join(f"{name}(args: {', '.join(s['required'])})"
-                         for name, s in tools.items())
+        spec = "; ".join(
+            f"{name}(args: {', '.join(s['required'])}"
+            + (f"; optional: {', '.join(s['optional'])}" if s.get("optional") else "")
+            + ")"
+            for name, s in tools.items())
         # bound dep results: one fat search dump must not blow the model's ctx
-        brief = {k: json.dumps(v, default=str)[:600] for k, v in inputs.items()}
+        # (squashed first — log/JSON noise reduced before the char cap bites)
+        brief = {k: json.dumps(squash_val(v), default=str)[:600] for k, v in inputs.items()}
         sibs = "; ".join(f"{s['id']}: {str(s['intent'])[:60]}"
                          for s in (context or {}).get("siblings", [])[:8])
         known = "; ".join(f"{k['id']}[{k['chars']}ch]: {k['intent']}"
@@ -596,6 +637,28 @@ class PlannerMixin:
         # must end with that file WRITTEN — plans compute the answer and silently
         # drop the deliverable (measured live), so bind a write of the sink's text
         out_path = _named_output(node["intent"])
+        # …and a build intent ('create a python app …') is owed FILES, not prose:
+        # with no literal 'to path.ext' the write-back never fired and the sink's
+        # 'here is a complete app…' prose became the answer (live calculator run).
+        # Depth-0 only — a nested sub-plan must not overwrite the project's main
+        # file with just one part of it.
+        if not out_path and node.get("depth", 0) == 0 \
+                and _BUILD_RE.search(node["intent"] or ""):
+            out_path = f"{_project_slug(node['intent'])}/main.py"
+        # when the deliverable is code, the sink must hand over ONE complete file
+        # (multi-block prose landed only the largest block in main.py) and say how
+        # to run it — T1's product assertion ('the answer names how to run it').
+        # Skipped under a contents-rewrite, which already sets a precise ask.
+        # shortcut: generated apps are never executed to verify them (GUI/
+        # interactive code can't run headless) — the ▶ console is the human's
+        # runner; upgrade when plans carry per-app verify commands.
+        if out_path.endswith(".py") and not _CONTENTS_RE.search(node["intent"] or ""):
+            ask = ("output ONE complete self-contained file in a single fenced "
+                   "code block, and say how to run it")
+            for c in kids:
+                if c.get("tool") == sink:
+                    base = str(c.get("intent") or "").rstrip(".")
+                    c["intent"] = f"{base} — {ask}" if base else ask
         writes_out = any(c.get("tool") == "write_file"
                          and str((c.get("args") or {}).get("path", "")) == out_path
                          for c in kids)

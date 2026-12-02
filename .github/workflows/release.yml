@@ -26,8 +26,9 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
           tags: |
-            # tag v0.1.0 -> image tag v0.1.0
-            type=ref,enable=true,prefix=v
+            # tag v0.1.0 -> image tag v0.1.0 (ref value is used verbatim;
+            # a prefix=v here would publish vv0.1.0)
+            type=ref,enable=true
       - name: Build and push
         uses: docker/build-push-action@v6
         with:

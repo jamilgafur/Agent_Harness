@@ -6,6 +6,7 @@ plus dynamic tools: drop a .py in /workspace/tools and it becomes a tool (P2).
 
 Convenience boundary, not a security one (see plan.txt §7).
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,7 +25,10 @@ from pydantic import BaseModel
 WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace")).resolve()
 SEARX_URL = os.environ.get("SEARX_URL", "http://host.docker.internal:8095")
 TOOLS_DIR = WORKSPACE / "tools"
-MAX_OUT = 20_000
+MAX_OUT = 20_000          # chars of output in a reply (head+tail clip)
+CAPTURE_MAX = 262_144     # bytes buffered per stream — runaway bound, then kill
+# full big outputs land in WORKSPACE/.spill (context-mode idea): the reply to the
+# model stays small, the whole text stays on disk, read_file pages it back
 app = FastAPI(title="harness-sandbox")
 
 
@@ -40,6 +44,11 @@ class WriteReq(BaseModel):
 
 class PathReq(BaseModel):
     path: str = "."
+
+
+class ReadReq(PathReq):
+    offset: int = 0     # 1-based first line to return; 0 = from the start
+    limit: int = 0      # max lines returned; 0 = no line cap (char clip still applies)
 
 
 class SearchReq(BaseModel):
@@ -59,25 +68,108 @@ def _confined(p: str) -> Path:
 
 
 def _clip(s: str) -> str:
-    return s if len(s) <= MAX_OUT else s[:MAX_OUT] + f"\n... <truncated {len(s) - MAX_OUT} chars>"
+    """Head+tail clip: the tail is where errors land, so it survives too."""
+    if len(s) <= MAX_OUT:
+        return s
+    head, tail = MAX_OUT * 3 // 4, MAX_OUT // 4
+    dropped = len(s) - head - tail
+    return s[:head] + f"\n... <{dropped} chars dropped — use read_file offset/limit>" + s[-tail:]
+
+
+def _spill(parts: dict[str, str]) -> tuple[str, int]:
+    """context-mode's contract: the FULL output goes to disk, the reply stays
+    small. Returns (workspace-relative path, chars stored)."""
+    body = "".join(f"--- {k} ---\n{v.rstrip()}\n" for k, v in parts.items() if v)
+    name = hashlib.sha1(body.encode()).hexdigest()[:12] + ".txt"
+    d = WORKSPACE / ".spill"        # derived at call time (tests swap WORKSPACE)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_text(body)
+    return f".spill/{name}", len(body)
+
+
+def _run_shell(cmd: str, timeout: int) -> dict:
+    """Run one command with BOUNDED output. capture_output buffers the whole
+    stream in RAM before clipping, so a runaway `yes`/huge build log could OOM
+    the sandbox container. Read both pipes with a byte cap; once both are full
+    (or time is up) kill the whole process group (shell=True children included)."""
+    # binary pipes: TextIOWrapper has no read1 (blocking read() would stall on
+    # the other pipe); bytes are capped the same and decoded with errors="replace"
+    p = subprocess.Popen(cmd, shell=True, cwd=WORKSPACE,
+                         start_new_session=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out = {"stdout": b"", "stderr": b""}
+    streams = {p.stdout: "stdout", p.stderr: "stderr"}
+    open_fds = set(streams)
+    deadline = time.time() + timeout
+    killed = timed_out = False
+    while open_fds:
+        if time.time() > deadline:
+            killed = timed_out = True
+            break
+        ready, _, _ = select.select(list(open_fds), [], [], 0.2)
+        for f in ready:
+            chunk = f.read1(65536)
+            if not chunk:
+                open_fds.discard(f)
+                continue
+            k = streams[f]
+            if len(out[k]) < CAPTURE_MAX:
+                out[k] += chunk[:CAPTURE_MAX - len(out[k])]
+            if len(out[k]) >= CAPTURE_MAX:
+                killed = True      # cap hit: a runaway must die here, not at the timeout
+                break
+        if killed:
+            break
+    if killed:
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+    rc = p.wait()
+    dec = lambda b: b.decode("utf-8", "replace")   # noqa: E731 — one-shot decode
+    full = {"stdout": dec(out["stdout"]), "stderr": dec(out["stderr"])}
+    if timed_out:
+        # teach the repair loop: interactive/GUI code can't be verified headless,
+        # re-running it only times out again (live calculator app wedge)
+        return {"rc": -1, "stdout": _clip(full["stdout"]),
+                "stderr": f"timeout after {timeout}s — if the program waits for "
+                          "input or opens a GUI, verify it with "
+                          "`python -m py_compile <file>` instead of running it"}
+    if killed:
+        full["stderr"] += f"\n... <killed: output limit {CAPTURE_MAX} chars>"
+    res = {"rc": rc, "stdout": _clip(full["stdout"]), "stderr": _clip(full["stderr"])}
+    if len(full["stdout"]) + len(full["stderr"]) > MAX_OUT:
+        # small reply + handle: the whole output stays readable via read_file
+        try:
+            res["spill"], res["chars"] = _spill(full)
+        except OSError:
+            pass                     # reply stays usable if .spill isn't writable
+    return res
 
 
 @app.post("/shell")
 def shell(req: ShellReq) -> dict:
     try:
-        r = subprocess.run(req.cmd, shell=True, cwd=WORKSPACE, capture_output=True,
-                           text=True, timeout=min(req.timeout, 60))
-        return {"rc": r.returncode, "stdout": _clip(r.stdout), "stderr": _clip(r.stderr)}
-    except subprocess.TimeoutExpired:
-        return {"rc": -1, "stdout": "", "stderr": f"timeout after {req.timeout}s"}
+        return _run_shell(req.cmd, min(req.timeout, 60))
+    except Exception as e:
+        return {"rc": -1, "stdout": "", "stderr": f"shell failed: {type(e).__name__}: {e}"[:300]}
 
 
 @app.post("/read_file")
-def read_file(req: PathReq) -> dict:
+def read_file(req: ReadReq) -> dict:
+    """Whole file by default; offset/limit pages big files line-wise (the way
+    to read the rest of a spill file or a large source file)."""
     p = _confined(req.path)
     if not p.is_file():
         raise HTTPException(404, f"not a file: {req.path!r}")
-    return {"content": _clip(p.read_text(errors="replace"))}
+    lines = p.read_text(errors="replace").splitlines()
+    start = min(max(req.offset - 1, 0), len(lines)) if req.offset else 0
+    chunk = lines[start:start + req.limit] if req.limit > 0 else lines[start:]
+    res = {"content": _clip("\n".join(chunk)), "offset": start + 1,
+           "lines": len(chunk), "lines_total": len(lines)}
+    if start + len(chunk) < len(lines):
+        res["next_offset"] = start + len(chunk) + 1
+    return res
 
 
 @app.post("/write_file")

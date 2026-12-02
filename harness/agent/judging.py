@@ -8,6 +8,7 @@ fail a good execution or pass a bad one on its own).
 """
 from typing import Any
 
+from ..compress import squash_val
 from ..prompts import resolve_params, resolve_prompt
 from .writing import _code_ok
 
@@ -62,8 +63,10 @@ class JudgeMixin:
         pred = node.get("condition") or node.get("success_predicate", "")
         if not pred:
             return True
+        # a fat log/JSON dump is squashed before the judge sees it (error lines
+        # and tracebacks survive verbatim — see compress.py)
         ask = (f"Task: {node['intent']}\nPredicate: {pred}\n"
-               f"Execution result: {exec_result}")
+               f"Execution result: {squash_val(exec_result)}")
         sys_p = resolve_prompt("judge", prompts)
         n = max(1, pa["samples"])   # samples>1 -> K-judge panel
         oks = 0

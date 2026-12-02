@@ -27,6 +27,7 @@ def _llm():
     bot = object.__new__(LLM)
     bot.client = _Cap()
     bot.model, bot.calls = "m", 0
+    bot.tokens_in = bot.tokens_out = 0
     return bot
 
 
@@ -53,6 +54,65 @@ def test_prose_calls_stay_unbounded_and_unformatted():
     assert "num_predict" not in bot.client.kw.get("options", {})
 
 
+def test_chat_json_feeds_the_error_back_and_repairs():
+    # small models mangle JSON; the repair round-trip is the isolation point
+    class _BadThenGood:
+        def __init__(self):
+            self.prompts = []
+
+        def chat(self, model, messages, **kw):
+            self.prompts.append(messages[-1]["content"])
+            return {"message": {"content": '{"ok": tru' if len(self.prompts) == 1
+                                    else '{"ok": true}'}}
+
+    bot = _llm()
+    bot.client = _BadThenGood()
+    out = bot.chat_json("s", "p", repairs=2)
+    assert out == {"ok": True}
+    assert "not valid JSON" in bot.client.prompts[1]        # error went back to the model
+
+
+def test_chat_json_returns_none_when_repairs_run_out():
+    class _AlwaysBad:
+        def chat(self, model, messages, **kw):
+            return {"message": {"content": "not json at all"}}
+
+    bot = _llm()
+    bot.client = _AlwaysBad()
+    assert bot.chat_json("s", "p", repairs=1) is None
+    assert bot.calls == 2                                    # 1 try + 1 repair, then stop
+
+
+def test_measured_token_usage_is_accumulated():
+    class _U:
+        def chat(self, model, messages, **kw):
+            return {"message": {"content": "hi"},
+                    "prompt_eval_count": 7, "eval_count": 3}
+
+    bot = _llm()
+    bot.client = _U()
+    bot.chat("s", "p", json_mode=False)
+    bot.chat("s", "p", json_mode=False)
+    assert (bot.tokens_in, bot.tokens_out) == (14, 6)        # provider's own counts
+
+
+def test_byok_measured_token_usage_is_accumulated():
+    class _U:
+        def post(self, url, json=None):
+            class R:
+                status_code = 200
+
+                def json(self):
+                    return {"choices": [{"message": {"content": "hi"}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+            return R()
+
+    bot = OpenAICompatLLM("http://x/v1", "k", "m")
+    bot.client = _U()
+    bot.chat("s", "p", json_mode=False)
+    assert (bot.tokens_in, bot.tokens_out) == (5, 2)
+
+
 # ---------- BYOK: OpenAI-compatible hosted endpoints ----------
 class _Resp:
     def __init__(self, content='{"ok": true}', status_code=200):
@@ -77,6 +137,7 @@ def _byok(resp: _Resp | None = None) -> OpenAICompatLLM:
     bot = object.__new__(OpenAICompatLLM)
     bot.base_url, bot.api_key = "https://api.example.com/v1", "sk-test"
     bot.model, bot.calls = "m", 0
+    bot.tokens_in = bot.tokens_out = 0
     bot.client = _CapHTTP(resp)
     return bot
 

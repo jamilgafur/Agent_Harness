@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>Agent Harness</title>
 <style>
   /* ---------------- design tokens ---------------- */
@@ -48,6 +50,7 @@
   button:hover { border-color:var(--acc); } button:active { transform:translateY(1px); }
   button:disabled { opacity:.5; cursor:default; }
   input:focus, textarea:focus { outline:none; border-color:var(--acc); box-shadow:0 0 0 3px #5a9bff29; }
+  :focus-visible { outline:2px solid var(--acc); outline-offset:2px; }   /* keyboard reach shows where you are */
   button.primary { background:var(--acc); border-color:var(--acc); color:#0b1524; font-weight:650; }
   button.ok { border-color:#3fb95099; color:var(--ok); font-weight:650; }
   button.ok:hover { background:#3fb9501f; border-color:var(--ok); }
@@ -64,13 +67,9 @@
   .ptitle { font-size:var(--fs-xs); font-weight:700; letter-spacing:.09em; text-transform:uppercase;
             color:var(--dim); display:flex; align-items:center; gap:8px; margin-bottom:7px; }
   .ptitle .right { margin-left:auto; font-weight:400; letter-spacing:0; text-transform:none; }
-  .rail3 { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr) minmax(0,1fr); gap:10px; }
-  .rail3 .panel { margin-bottom:0; background:var(--panel2); }
-  @media (max-width:1150px){ .rail3 { grid-template-columns:1fr; } .rail3 .panel { margin-bottom:10px; } }
   #planbar { display:none; border-color:#e3b34155; border-left:3px solid var(--warn); }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  details.dev summary, details.cmp summary { cursor:pointer; color:var(--dim); user-select:none; }
-  details.dev[open] summary { margin-bottom:8px; }
+  details.cmp summary { cursor:pointer; color:var(--dim); user-select:none; }
 
   /* ---------------- canvas ---------------- */
   #viewport { position:relative; height:calc(100vh - 350px); min-height:400px;
@@ -158,7 +157,6 @@
   .tab .tdot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; flex-shrink:0; }
   .tab .tdel { margin-left:10px; padding:0 6px; border-radius:6px; color:var(--err); opacity:.65; font-weight:bold; flex-shrink:0; }
   .tab .tdel:hover { opacity:1; background:#f8514926; }
-  .tab.plus { color:var(--acc); font-size:var(--fs-lg); padding:2px 12px; align-self:center; }
   .dot.on { background:var(--ok); } .dot.off { background:#555; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; }
 
@@ -183,8 +181,9 @@
   /* ---------------- modal ---------------- */
   #modal { position:fixed; inset:0; background:#060a10cc; backdrop-filter:blur(3px); display:none;
            align-items:center; justify-content:center; z-index:50; }
-  #modal .card { width:min(760px,92vw); max-height:86vh; overflow:auto; border-radius:12px;
-                 box-shadow:0 14px 44px #000b; }
+  #modal .card { width:min(760px,92vw); border-radius:12px;
+                 box-shadow:0 14px 44px #000b; overflow:visible; }
+  #modalbody { max-height:calc(86vh - 26px); overflow:auto; }   /* scroll the body, not the card: the ✕ stays put */
 
   /* ---------------- toasts ---------------- */
   #toasts { position:fixed; right:14px; bottom:14px; z-index:80; display:flex;
@@ -200,13 +199,6 @@
   .toast .tx { cursor:pointer; color:var(--dim); padding:0 2px; }
   .toast .tx:hover { color:var(--fg); }
   @keyframes toastin { from { opacity:0; transform:translateY(8px); } }
-
-  /* ---------------- new-run FAB ---------------- */
-  #fab { position:fixed; right:18px; bottom:18px; z-index:40; border-radius:999px;
-         padding:13px 20px; font-size:var(--fs-md); font-weight:700; background:var(--acc);
-         border-color:var(--acc); color:#0b1524; box-shadow:0 8px 24px #5a9bff55; }
-  #fab:hover { background:#6ba6ff; border-color:#6ba6ff; }
-  #toasts:not(:empty) ~ #fab { bottom:18px; }
 
   /* ---------------- settings ---------------- */
   .setrow { display:flex; align-items:center; gap:10px; justify-content:space-between;
@@ -243,6 +235,7 @@
   body[data-theme="light"] .edge.dead { stroke:var(--err); }
   body[data-theme="light"] .outnode .card { fill:#e7f6ec; }
   body[data-theme="light"] .panel { box-shadow:0 2px 8px #00101818; }
+  body[data-theme="light"] #emptystate { background:#e9edf3cc; }
   body[data-theme="light"] #log { background:var(--inset); }
   body[data-theme="light"] .chip { background:var(--inset); }
   body[data-theme="light"] .toast { box-shadow:0 8px 24px #0012; }
@@ -253,72 +246,185 @@
   body.no-anim *, body.no-anim *:before, body.no-anim *:after {
     animation:none !important; transition:none !important; }
 
+  /* ---------------- app shell (v2 layout) ---------------- */
+  body { display:flex; flex-direction:column; overflow:hidden; height:100vh; }
+  header { flex-shrink:0; }
+  #tabbar { position:static; flex-shrink:0; }
+  #runbar { display:flex; gap:10px; align-items:center; padding:6px 14px; background:var(--panel2);
+            border-bottom:1px solid var(--line); font-size:var(--fs-sm); flex-shrink:0; min-height:38px;
+            flex-wrap:wrap; }
+  #runbar .rlabel { font-size:var(--fs-2xs); letter-spacing:.1em; text-transform:uppercase; color:var(--dim); }
+  #runbar #runintent { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #layout { display:flex; flex-direction:column; flex:1; min-height:0; padding:10px 14px 12px; gap:10px; }
+  #layout > .panel { margin-bottom:0; flex-shrink:0; }
+  #viewport { flex:1; min-height:240px; height:auto; margin-bottom:0; }
+  .spacer { flex:1; }
+
+  /* canvas overlays */
+  #emptystate { position:absolute; inset:0; display:none; flex-direction:column; gap:12px;
+                align-items:center; justify-content:center; text-align:center; color:var(--dim);
+                background:#0a0e13aa; padding:20px; }
+  #emptystate.on { display:flex; }
+  #emptystate h2 { color:var(--fg); margin:0; font-size:var(--fs-xl); }
+  #vphint { position:absolute; left:10px; bottom:8px; font-size:var(--fs-2xs); color:var(--dim);
+            background:var(--inset); border:1px solid var(--line); border-radius:999px; padding:2px 10px;
+            pointer-events:none; }
+  .vpctrl { position:absolute; right:10px; top:10px; display:flex; gap:4px; }
+  .vpctrl button { padding:3px 10px; font-size:var(--fs-xs); background:var(--panel); }
+
+  /* dock: one compact tabbed panel instead of stacked rails */
+  #dock { flex-shrink:0; background:var(--panel); border:1px solid var(--line); border-radius:10px;
+          box-shadow:0 2px 8px #00000044; overflow:hidden; }
+  .docktabs { display:flex; gap:2px; align-items:center; padding:5px 8px; border-bottom:1px solid var(--line);
+              background:var(--panel2); }
+  .dtab { border:1px solid transparent; background:transparent; color:var(--dim); border-radius:7px;
+          padding:4px 12px; font-size:var(--fs-sm); cursor:pointer; }
+  .dtab:hover { color:var(--fg); background:var(--inset); }
+  .dtab.on { color:var(--acc); border-color:#5a9bff55; background:#5a9bff14; }
+  .term { margin-top:8px; padding:10px 12px; background:var(--inset); border:1px solid var(--line); border-radius:8px;
+    font:var(--fs-xs)/1.5 var(--mono); white-space:pre-wrap; word-break:break-word; max-height:220px; overflow:auto; }
+  .dbtn { padding:3px 9px; font-size:var(--fs-sm); }
+  .dockbody { height:222px; overflow:auto; padding:10px 13px; }
+  #dock.mini .dockbody { display:none; }
+  .dpane { display:none; }
+  .dpane.on { display:block; }
+  .dpane .ptitle { margin-bottom:6px; }
+  .dempty { color:var(--dim); font-size:var(--fs-sm); padding:14px 4px; text-align:center; }
+  #detailhint { cursor:pointer; }
+  #detailhint:hover { color:var(--fg); border-color:var(--err); }
+  #detail { max-height:none; }
+  #log { height:150px; }
+
+  /* modal: every dialog gets a ✕, Esc and backdrop close */
+  #modal .card { position:relative; }
+  #modal .mx { position:absolute; top:10px; right:12px; z-index:2; padding:2px 11px; line-height:1.5;
+               border-radius:8px; color:var(--dim); }
+  #modal .mx:hover { color:var(--fg); border-color:var(--err); }
+  #modalbody > b:first-child { display:block; padding-right:36px; margin-bottom:4px; }
+
+  /* queue & runs lists */
+  .qsec { margin:12px 0 4px; font-size:var(--fs-xs); font-weight:700; letter-spacing:.08em;
+          text-transform:uppercase; color:var(--dim); }
+  .qrow { display:flex; gap:10px; align-items:center; border:1px solid var(--line); border-radius:8px;
+          padding:7px 11px; margin:5px 0; background:var(--inset); flex-wrap:wrap; }
+  .qrow .qmain { flex:1; min-width:200px; }
+  .qrow .qtitle { color:var(--fg); font-size:var(--fs-sm); }
+  .qrow .qsub { color:var(--dim); font-size:var(--fs-xs); }
+  .qrow .qact { display:flex; gap:6px; flex-shrink:0; }
+  .qrow button { padding:3px 11px; font-size:var(--fs-xs); }
+  .filters { display:flex; gap:6px; margin:8px 0; flex-wrap:wrap; align-items:center; }
+  .filters input { flex:1; min-width:160px; padding:5px 10px; }
+  .filters .fchip { padding:3px 11px; border-radius:999px; border:1px solid var(--line2);
+                    background:var(--inset); color:var(--dim); font-size:var(--fs-xs); cursor:pointer; }
+  .filters .fchip.on { color:var(--acc); border-color:var(--acc); }
+  .stat { font-family:var(--mono); font-size:var(--fs-2xs); color:var(--dim); white-space:nowrap; }
+
   /* ---------------- compact / mobile ---------------- */
   @media (max-width:760px){
     header { flex-wrap:wrap; height:auto; padding:6px 10px; row-gap:6px; }
-    #tabbar { top:0; position:static; }
-    .tab { max-width:200px; }
-    #viewport { height:calc(100vh - 440px); min-height:300px; }
-    #fab { right:12px; bottom:12px; padding:11px 16px; }
+    #tabbar { overflow-x:auto; }
+    .tab { max-width:180px; }
+    .dockbody { height:180px; }
+    #vphint { display:none; }
   }
 </style>
 </head>
 <body>
 <header>
   <span class="brand"><span class="mark"></span>Agent Harness</span>
-  <span class="chip" id="health">…</span>
-  <span class="chip brk" id="brk" title="breaks (failed / blocked / escalated) and waiting nodes — click to jump between them"></span>
-  <span class="chip" id="attention"></span>
-  <span class="chip" id="agentcount"></span>
-  <span class="chip" id="metrics" title="task success · avg latency · delegation depth · first-pass"></span>
+  <span class="chip" id="health" title="core + LLM liveness, live agents">…</span>
   <span class="spacer"></span>
-  <span class="chip"><button onclick="fit()" title="recenter the graph">fit all</button><button onclick="zoom(1.25)" title="zoom in">+</button><button onclick="zoom(0.8)" title="zoom out">−</button></span>
-  <button onclick="showSettings()" title="settings — theme, motion, budgets">⚙</button>
-  <button onclick="showHelp()" title="how this works">ⓘ</button>
+  <button id="attention" class="chip attn" onclick="showQueue()" title="everything waiting on a human decision — click for the list">…</button>
+  <span class="chip brk" id="brk" title="runs with broken nodes and stalled nodes — click for the list"></span>
+  <button onclick="showRuns()" title="browse, search and clean up runs">runs <b id="runcount"></b></button>
+  <button class="primary" onclick="newRun()" title="start a new run (N)">＋ New run</button>
+  <button onclick="showSettings()" title="settings — theme, font, budgets" aria-label="settings">⚙</button>
+  <button onclick="showHelp()" title="how this works (?)" aria-label="help">?</button>
 </header>
 
-<div id="tabbar"><span id="tabs" style="display:flex;overflow-x:auto;flex:1"></span><button class="tab" onclick="showKnowledge()" title="accumulated knowledge tree of the selected run">knowledge</button><button class="tab" onclick="showOutput()" title="results of the selected run">output</button><button class="tab plus" onclick="newRun()" title="new run">＋</button></div>
+<div id="tabbar"><span id="tabs" style="display:flex;overflow-x:auto;flex:1"></span><button class="tab more" onclick="showRuns()" title="all runs — search, open, clean up">all runs ▾</button></div>
+
+<div id="runbar">
+  <span class="rlabel">run</span><b id="runintent">—</b>
+  <span class="spacer"></span>
+  <button onclick="showOutput()" title="final output of the selected run">📄 output</button>
+  <button onclick="showKnowledge()" title="knowledge tree of the selected run">🌳 knowledge</button>
+</div>
 
 <div id="layout">
   <div class="panel" id="planbar"></div>
-  <div id="viewport"><svg id="canvas"><g id="world"></g><g id="agentlayer"></g></svg></div>
-
-  <div class="rail3">
-    <div class="panel">
-      <div class="ptitle">Node inspector <span class="chip right" id="detailhint">click a node</span></div>
-      <div id="detail"></div>
+  <div id="viewport">
+    <svg id="canvas"><g id="world"></g><g id="agentlayer"></g></svg>
+    <div id="emptystate">
+      <h2>Watch your agents work here</h2>
+      <div style="max-width:460px;line-height:1.7">Create a run and the agents break it into steps on this graph —
+        you approve the plan, then watch it run bottom-up to the answer.</div>
+      <button class="primary" style="padding:9px 22px;font-weight:700" onclick="newRun()">＋ Create your first run</button>
     </div>
-    <div class="panel">
-      <div class="ptitle">Tools &amp; skills <span class="right"><button onclick="loadTools()">refresh</button></span></div>
-      <div id="tools"><span class="chip">loading…</span></div>
-      <details class="cmp" style="margin-top:8px">
-        <summary>＋ register a skill — usable at the next claim</summary>
-        <label class="f">name<input id="sk_name" placeholder="count_lines" spellcheck="false"></label>
-        <label class="f">description<input id="sk_desc" placeholder="count the lines of a workspace file"></label>
-        <label class="f">required args (comma-separated)<input id="sk_args" placeholder="path" spellcheck="false"></label>
-        <label class="f">shell template — {arg} placeholders<textarea id="sk_cmd" placeholder="wc -l < {path}" spellcheck="false" style="min-height:44px"></textarea></label>
-        <div style="margin-top:8px;font-size:var(--fs-xs);color:var(--mut)">New skills land <i>unvetted</i>: first use shows a human an approval card.</div>
-        <div class="row" style="margin-top:8px">
-          <button class="ok" onclick="createSkill()">register skill</button>
-          <span class="chip" id="skillhint"></span>
-        </div>
-      </details>
-    </div>
-    <div class="panel">
-      <div class="ptitle">Workspace files <span class="right"><button onclick="loadFiles()">refresh</button> <span class="chip" id="filespath"></span></span></div>
-      <div id="files"></div>
+    <div id="vphint">drag to pan · scroll to zoom · click a node for details</div>
+    <div class="vpctrl">
+      <button onclick="fit()" title="fit the whole graph (F)">fit</button>
+      <button onclick="zoom(1.25)" title="zoom in">+</button>
+      <button onclick="zoom(0.8)" title="zoom out">−</button>
     </div>
   </div>
 
-  <details class="panel dev"><summary>Developer — live agents &amp; event log</summary>
-    <div class="agrow" id="agents"></div>
-    <div class="ptitle">Events</div><div id="log"></div>
-  </details>
+  <div id="dock">
+    <div class="docktabs">
+      <button class="dtab on" onclick="dock('inspector')" title="details of the selected node">🔍 inspector</button>
+      <button class="dtab" onclick="dock('tools')" title="tools &amp; skills the agents can claim">🛠 tools &amp; skills</button>
+      <button class="dtab" onclick="dock('files')" title="sandbox workspace files">📁 files</button>
+      <button class="dtab" onclick="dock('console')" title="run &amp; test code in the sandbox workspace">▶ console</button>
+      <button class="dtab" onclick="dock('activity')" title="live agents &amp; event log">📈 activity</button>
+      <span class="spacer"></span>
+      <button class="dbtn" id="dockbtn" onclick="dockToggle()" title="collapse this panel">⌄</button>
+    </div>
+    <div class="dockbody" id="dockbody">
+      <div class="dpane on" id="p-inspector">
+        <div class="ptitle">Node inspector <span class="chip right" id="detailhint" onclick="clearDetail()" title="clear the selection and go back">nothing selected</span></div>
+        <div id="detail"><div class="dempty">Click any node on the graph to see its intent, status, why it is waiting or broken, and its output.</div></div>
+      </div>
+      <div class="dpane" id="p-tools">
+        <div class="ptitle">Tools &amp; skills <span class="right"><button onclick="loadTools()">refresh</button></span></div>
+        <div id="tools"><span class="chip">loading…</span></div>
+        <details class="cmp" style="margin-top:8px">
+          <summary>＋ register a skill — usable at the next claim</summary>
+          <label class="f">name<input id="sk_name" placeholder="count_lines" spellcheck="false"></label>
+          <label class="f">description<input id="sk_desc" placeholder="count the lines of a workspace file"></label>
+          <label class="f">required args (comma-separated)<input id="sk_args" placeholder="path" spellcheck="false"></label>
+          <label class="f">shell template — {arg} placeholders<textarea id="sk_cmd" placeholder="wc -l < {path}" spellcheck="false" style="min-height:44px"></textarea></label>
+          <div style="margin-top:8px;font-size:var(--fs-xs);color:var(--mut)">New skills land <i>unvetted</i>: first use shows a human an approval card.</div>
+          <div class="row" style="margin-top:8px">
+            <button class="ok" onclick="createSkill()">register skill</button>
+            <span class="chip" id="skillhint"></span>
+          </div>
+        </details>
+      </div>
+      <div class="dpane" id="p-files">
+        <div class="ptitle">Workspace files <span class="right"><button onclick="loadFiles()">refresh</button> <span class="chip" id="filespath"></span></span></div>
+        <div id="files"></div>
+      </div>
+      <div class="dpane" id="p-console">
+        <div class="ptitle">Sandbox console <span class="chip right">runs in the workspace the agents write to</span></div>
+        <div class="row">
+          <input id="shcmd" style="flex:1;min-width:200px" spellcheck="false" autocomplete="off"
+                 placeholder="ls  ·  python calculator/main.py  ·  python -m pytest calculator"
+                 title="shell command — Enter runs it"
+                 onkeydown="if(event.key==='Enter')runShell()">
+          <button class="ok" onclick="runShell()">run ▸</button>
+        </div>
+        <pre id="shout" class="term"><span style="color:var(--mut)">Type a command and press Enter to run and test what a run produced.</span></pre>
+      </div>
+      <div class="dpane" id="p-activity">
+        <div class="agrow" id="agents"></div>
+        <div class="ptitle">Events</div><div id="log"></div>
+      </div>
+    </div>
+  </div>
 </div>
 
-<div id="modal"><div class="panel card"><div id="modalbody"></div></div></div>
-<div id="toasts"></div>
-<button id="fab" onclick="newRun()" title="start a new run">＋ New run</button>
+<div id="modal"><div class="panel card" role="dialog" aria-modal="true"><button class="mx" onclick="closeModal()" title="close (Esc)" aria-label="close dialog">✕</button><div id="modalbody"></div></div></div>
+<div id="toasts" aria-live="polite"></div>
 
 <script>
 // ---------- state ----------
@@ -328,13 +434,19 @@ const SEEN=new Set(), POSPREV={}, AGPOS={}, ANIM={};
 let view={x:40,y:30,k:1}; const W=256,H=76,CW=352,RH=100;  // node-box geometry (px) — keep in step with the .node font sizes
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// q(): escape a value embedded in an inline single-quoted JS string inside an
+// onclick attribute. The browser HTML-decodes attribute values BEFORE the JS runs,
+// so esc() is not enough there — a crafted file name or node id would still break
+// out of the quote. These JS escapes survive the attribute decode unchanged.
+const QESC={'\\':'\\\\',"'":"\\'",'"':'\\"','<':'\\x3c','>':'\\x3e','&':'\\x26',
+            '\n':'\\n','\r':'\\r','\u2028':'\\u2028','\u2029':'\\u2029'};
+const q=s=>String(s).replace(/['"\\<&>\n\r\u2028\u2029]/g,c=>QESC[c]);
 
 // ---------- toasts ----------
-let TOAST_N=0;
 function toast(msg,kind='info',ms=4200){
   const box=$('toasts'); if(!box)return;
-  const t=document.createElement('div'); t.className='toast '+kind; t.dataset.n=++TOAST_N;
-  t.innerHTML=`<span class="tmsg">${msg}</span><span class="tx" title="dismiss">✕</span>`;
+  const t=document.createElement('div'); t.className='toast '+kind;
+  t.innerHTML=`<span class="tmsg">${msg}</span><span class="tx" role="button" tabindex="0" title="dismiss" aria-label="dismiss">✕</span>`;
   t.querySelector('.tx').onclick=()=>t.remove();
   box.appendChild(t);
   while(box.children.length>4) box.firstChild.remove();
@@ -344,7 +456,7 @@ function toast(msg,kind='info',ms=4200){
 // ---------- settings (persisted in localStorage) ----------
 // v:2 = the rem type scale: font is now the ROOT size (12–22px) that scales the
 // whole UI, not a body px size (v1 was 10–18px) — stale v1 values are discarded.
-const SETDEF={theme:'dark',font:16,anim:true,devOpen:false,autoFit:true,v:2};
+const SETDEF={theme:'dark',font:16,anim:true,autoFit:true,v:2};
 const savedUI=JSON.parse(localStorage.getItem('harness_ui')||'{}');
 const UI={...SETDEF,...savedUI};
 if(savedUI.v!==SETDEF.v) UI.font=SETDEF.font;
@@ -357,23 +469,86 @@ function applyUI(){
   document.body.dataset.theme=UI.theme;
   document.documentElement.style.fontSize=UI.font+'px';   // rem scale base
   document.body.classList.toggle('no-anim',!UI.anim);
-  const dev=document.querySelector('details.dev'); if(dev) dev.open=!!UI.devOpen;
 }
 let POLICY={};   // server policy mirror (ws + /policy), used by settings panel
 
-const api=async(m,p,b)=>{const r=await fetch(p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined});
+const api=async(m,p,b)=>{let r;
+  try{ r=await fetch(p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined}); }
+  catch(err){   // network failure (core restarting): say so instead of failing silently
+    const e={level:'error',msg:`${m} ${p}: server unreachable`}; logLine(e); toast(esc(e.msg),'error',6000); throw err; }
   const j=await r.json().catch(()=>({})); if(!r.ok){const e={level:'error',msg:`${m} ${p}: ${JSON.stringify(j.detail??j)}`};logLine(e);toast(esc(e.msg),'error',6000); throw new Error(r.status);} return j;};
 
+// ---------- modal: every dialog closes with ✕, Esc or a backdrop click ----------
+let LASTFOCUS=null;
+function openModal(){
+  LASTFOCUS=document.activeElement;
+  $('modal').style.display='flex';
+  const f=$('modal').querySelector('button,input,textarea,select,[tabindex]'); if(f)f.focus();
+}
+function closeModal(){ document.getElementById('modal').style.display='none';
+  if(LASTFOCUS&&LASTFOCUS.focus) LASTFOCUS.focus(); }
+$('modal').addEventListener('click',e=>{ if(e.target.id==='modal') closeModal(); });
+document.addEventListener('keydown',e=>{
+  const typing=/INPUT|TEXTAREA|SELECT/.test((document.activeElement||{}).tagName||'');
+  if(e.key==='Escape'){ closeModal(); return; }
+  // keyboard activation for role="button" spans (tabs, nodes, chips, toast ✕)
+  if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.matches&&e.target.matches('[role="button"]')){
+    e.preventDefault(); e.target.dispatchEvent(new MouseEvent('click',{bubbles:true})); return;
+  }
+  // focus trap: Tab must stay inside an open dialog
+  if(e.key==='Tab'&&$('modal').style.display==='flex'){
+    const f=[...$('modal').querySelectorAll('button,input,textarea,select,a[href],[tabindex]')]
+      .filter(el=>el.offsetParent!==null);
+    if(f.length){ const first=f[0], last=f[f.length-1];
+      if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
+      else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
+      else if(!f.includes(document.activeElement)){ e.preventDefault(); first.focus(); } }
+    return;
+  }
+  if(typing||$('modal').style.display==='flex') return;
+  if(e.key==='n'||e.key==='N'){ e.preventDefault(); newRun(); }
+  else if(e.key==='f'||e.key==='F'){ e.preventDefault(); fit(); }
+  else if(e.key==='?'){ e.preventDefault(); showHelp(); }
+});
+
+// ---------- bottom dock (inspector / tools / files / console / activity) ----------
+const DOCKS=['inspector','tools','files','console','activity'];
+function dock(name){
+  const i=DOCKS.indexOf(name); if(i<0)return;
+  document.querySelectorAll('.dtab').forEach((b,j)=>b.classList.toggle('on',j===i));
+  DOCKS.forEach((d,j)=>$('p-'+d).classList.toggle('on',j===i));
+  $('dock').classList.remove('mini'); $('dockbtn').textContent='⌄';
+  if(name==='files') loadFiles(); if(name==='tools') loadTools();
+  if(name==='console') $('shcmd').focus();
+}
+function dockToggle(){
+  $('dockbtn').textContent=$('dock').classList.toggle('mini')?'⌃':'⌄';
+}
+function clearDetail(){
+  $('detail').innerHTML='<div class="dempty">Click any node on the graph to see its intent, status, why it is waiting or broken, and its output.</div>';
+  $('detailhint').textContent='nothing selected';
+}
+let METRICS_TXT='', RUNTOTAL=0;
+
 // ---------- boot / ws ----------
+function setHealth(h){
+  const lm=h.llm||{};
+  $('health').textContent=`core ✓ · LLM ${h.llm_ok?'✓':'✗'} ${lm.model||lm.provider||''}`.trim();
+  $('health').title=`${lm.provider||'ollama'} · ${lm.endpoint||''} · ${h.agents} agents alive (${h.agents_seen} seen since start) · ${h.runs} runs`;
+}
 async function boot(){
   applyUI();
-  const h=await api('GET','/health'); const lm=h.llm||{};
-  $('health').textContent=`core ✓ · ${lm.provider||'ollama'} ${h.llm_ok?'✓':'✗'}${lm.model?' '+lm.model:''} · ${h.agents} agents`;
+  // each step stands alone: a down core must still leave the page alive — the
+  // socket below reconnects on its own and repopulates everything on open
+  try{ setHealth(await api('GET','/health')); }catch(e){}
   try{ POLICY=await api('GET','/policy'); }catch(e){}
-  await refreshRuns(); ws(); loadFiles(); loadTools(); requestAnimationFrame(tick);
+  try{ await refreshRuns(); }catch(e){}
+  ws(); loadFiles(); loadTools(); requestAnimationFrame(tick);
 }
 function ws(){
-  const s=new WebSocket(`ws://${location.host}/ws`); WS=s;
+  const s=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws`); WS=s;
+  s.onopen=async()=>{ try{ setHealth(await api('GET','/health')); }catch(e){}
+    try{ await refreshRuns(); }catch(e){} };
   s.onmessage=ev=>{const m=JSON.parse(ev.data);
     if(m.type==='state'){ const r=ALL[m.run_id]||(ALL[m.run_id]={});
       r.nodes=m.nodes; r.stats=m.stats; r.active=m.active; r.pending=new Set(m.pending||[]);
@@ -387,20 +562,24 @@ function ws(){
         m.approval.status==='pending'?r.pending.add(m.approval.node_id):r.pending.delete(m.approval.node_id); draw(); } }
     if(m.type==='run'){ refreshRuns(); }
     if(m.type==='policy'){ POLICY=m.policy||{}; }
-    if(m.type==='run_deleted'){ delete ALL[m.run_id]; if(RUN===m.run_id){RUN=null;$('detail').textContent='';} refreshRuns(); }
+    if(m.type==='run_deleted'){ delete ALL[m.run_id]; if(RUN===m.run_id){RUN=null;clearDetail();} refreshRuns(); }
   };
-  s.onclose=()=>setTimeout(ws,3000);
+  s.onclose=()=>{ $('health').textContent='⚠ disconnected — reconnecting…';
+                  setTimeout(ws,3000); };
 }
 async function refreshRuns(){
   const runs=await api('GET','/runs');
+  RUNTOTAL=runs.length; $('runcount').textContent=`(${runs.length})`;
   const ids=new Set(runs.map(r=>r.id));
-  for(const r of runs.slice(0,12)){
-    const s=await api('GET',`/runs/${r.id}`);
-    ALL[r.id]={intent:r.intent,created:r.created,nodes:s.nodes,stats:s.stats,active:s.active,
-               phase:s.phase,constraints:s.constraints||[],plan_ready:s.plan_ready,
-               prompts:s.prompts||{},params:s.params||{},warnings:s.warnings||[],
-               pending:new Set(s.pending||[])};
-  }
+  await Promise.all(runs.slice(0,12).map(async r=>{
+    try{
+      const s=await api('GET',`/runs/${r.id}`);
+      ALL[r.id]={intent:r.intent,created:r.created,nodes:s.nodes,stats:s.stats,active:s.active,
+                 phase:s.phase,constraints:s.constraints||[],plan_ready:s.plan_ready,
+                 prompts:s.prompts||{},params:s.params||{},warnings:s.warnings||[],
+                 pending:new Set(s.pending||[])};
+    }catch(e){}   // one unreadable run must not stall the whole refresh
+  }));
   for(const id of Object.keys(ALL)) if(!ids.has(id)) delete ALL[id];
   if(!RUN&&runs[0]) RUN=runs[0].id;
   if(RUN&&!ALL[RUN]) RUN=runs[0]?runs[0].id:null;
@@ -408,8 +587,9 @@ async function refreshRuns(){
   if(RUN){ $('log').innerHTML=''; (await api('GET',`/runs/${RUN}/events`)).forEach(logLine); draw(); if(UI.autoFit)fit(); }
   const m=await api('GET','/metrics');
   const t=m.total;
-  $('metrics').textContent=t.tsr_pct===null?'no finished runs'
-    :`TSR ${t.tsr_pct}% · ${(t.avg_latency_ms/1000).toFixed(0)}s · depth ${t.max_delegation_depth} · 1st-pass ${t.first_pass_pct}%`;
+  const tok=Object.values(m.runs||{}).reduce((a,r)=>a+(r.tokens||0),0);
+  METRICS_TXT=t.tsr_pct===null?'no finished runs yet'
+    :`task success ${t.tsr_pct}% · avg latency ${(t.avg_latency_ms/1000).toFixed(0)}s · depth ${t.max_delegation_depth} · first-pass ${t.first_pass_pct===null?'—':t.first_pass_pct+'%'}${tok?` · ${tok>=1000?(tok/1000).toFixed(0)+'k':tok} tokens`:''}`;
   attention();
 }
 let TABS_KEY='';
@@ -426,10 +606,12 @@ function drawTabs(){
     const brk=nodes.filter(isBreak).length;
     const pend=(r.pending||new Set()).size, esc_=nodes.filter(n=>n.state==='ESCALATED').length;
     const color=r.plan_ready?'#e3b341':r.phase==='planning'?'#8b949e':brk?'#f85149':pend+esc_?'#e3b341':r.active?'#58a6ff':(done===total&&total?'#3fb950':'#8b949e');
-    return `<span class="tab ${rid===RUN?'on':''}" title="${esc(r.intent||'')}">
-      <span class="tlabel" onclick="selRun('${rid}')"><span class="tdot" style="background:${color}"></span>${r.phase==='planning'?'📋 ':''}${esc(rid)} · ${esc((r.intent||'').slice(0,26))} · ${done}/${total}${brk?` · <b style="color:#f85149">⛔${brk}</b>`:''}${r.active||r.phase==='planning'?'':' ✓'}</span>
-      <span class="tdel" title="delete run" onclick="delRun('${rid}')">✕</span></span>`;
+    return `<span class="tab ${rid===RUN?'on':''}" title="${esc(rid)} — ${esc(r.intent||'')}">
+      <span class="tlabel" role="button" tabindex="0" onclick="selRun('${q(rid)}')"><span class="tdot" style="background:${color}"></span>${r.phase==='planning'?'📋 ':''}${esc((r.intent||rid).slice(0,26))} · ${done}/${total}${brk?` · <b style="color:#f85149">⛔${brk}</b>`:''}${r.active||r.phase==='planning'?'':' ✓'}</span>
+      <span class="tdel" role="button" tabindex="0" title="delete run" onclick="delRun('${q(rid)}')">✕</span></span>`;
   }).join('');
+  const cur=ALL[RUN];
+  $('runintent').textContent=cur?`${(cur.intent||RUN).slice(0,90)}`:'—';
 }
 
 // ---------- plan checkpoint bar (plan first, user approves, then bottom-up) ----------
@@ -485,7 +667,7 @@ function planBar(){
       ${chips}</div>
     <div class="row" style="margin-top:8px">
       <button class="ok" style="padding:7px 18px;font-weight:bold" onclick="goRun()" ${r.plan_ready?'':'disabled title="planners still working…"'}>✔ plan is good — start bottom-up execution</button>
-      ${!r.plan_ready?`<button class="danger" onclick="goRun()" title="start with the plan as-is now${gated?` — ${gated} branch${gated===1?'':'es'} will refine after results arrive`:''}; nodes still missing never happen">⚠ start partial plan anyway</button>`:''}
+      ${!r.plan_ready?`<button class="danger" onclick="goRun()" title="start now with the plan as-is${gated?` — ${gated} branch${gated===1?'':'es'} still refining will finish with whatever material they have`:''}">⚠ start without the unfinished branches</button>`:''}
       <button onclick="addBranch('root')" title="add a new branch under the head — the LLM fleshes it out from what you type">＋ add a top-level branch</button>
     </div>${cfHtml}`;
 }
@@ -515,25 +697,25 @@ async function delConstraint(i){
 async function goRun(){ PLANBAR_KEY=''; await api('POST',`/runs/${RUN}/go`); planBar(); toast('▶ plan approved — execution started','ok'); }
 async function replanNode(rid,nid){
   await api('POST',`/runs/${rid}/nodes/${nid}/replan`);
-  $('detail').textContent=''; $('detailhint').textContent='click a node'; draw();
+  clearDetail(); draw();
 }
 function askText(title, placeholder, onok){
   $('modalbody').innerHTML=`<b>${title}</b>
     <div class="row" style="margin-top:8px"><input id="askv" placeholder="${esc(placeholder)}" style="flex:1;min-width:260px;padding:6px 10px"></div>
-    <div class="row" style="margin-top:8px"><button id="askok" style="border-color:#58a6ff;color:#58a6ff;padding:6px 16px">ok</button><button onclick="$('modal').style.display='none'">cancel</button></div>`;
-  $('modal').style.display='flex';
+    <div class="row" style="margin-top:8px"><button id="askok" style="border-color:#58a6ff;color:#58a6ff;padding:6px 16px">ok</button><button onclick="closeModal()">cancel</button></div>`;
+  openModal();
   const v=$('askv'); v.focus();
-  $('askok').onclick=()=>{const t=v.value.trim(); if(t){$('modal').style.display='none'; onok(t);}};
+  $('askok').onclick=()=>{const t=v.value.trim(); if(t){closeModal(); onok(t);} else toast('type something first','warn');};
   v.onkeydown=e=>{if(e.key==='Enter')$('askok').click();};
 }
 function addBranch(parent){
-  askText(`＋ new branch under ${parent} — the LLM will break it down using the neighbor context`,
+  askText(`＋ new branch under ${esc(parent)} — the LLM will break it down using the neighbor context`,
           'e.g. compare vLLM vs TGI for production serving', async text=>{
     await api('POST',`/runs/${RUN}/nodes`,{intent:text,parent});
   });
 }
 async function editIntent(rid,nid){
-  askText(`✎ edit intent — ${nid}`,'refined instruction', async text=>{
+  askText(`✎ edit intent — ${esc(nid)}`,'refined instruction', async text=>{
     await api('PATCH',`/runs/${rid}/nodes/${nid}`,{intent:text});
     clickNode(nid);
   });
@@ -542,20 +724,31 @@ async function editArgs(rid,nid){
   const n=(await fetchNode(rid,nid))||{};
   $('modalbody').innerHTML=`<b>⚙ args — ${esc(nid)} <span style="color:var(--dim)">${esc(n.tool||'')}</span></b>
     <textarea id="argedit" style="min-height:220px;margin-top:6px">${esc(JSON.stringify(n.args||{},null,2))}</textarea>
-    <div class="row" style="margin-top:8px"><button id="argsave" style="border-color:#58a6ff;color:#58a6ff;padding:6px 16px">save args</button><button onclick="$('modal').style.display='none'">cancel</button></div>`;
-  $('modal').style.display='flex';
-  $('argsave').onclick=async()=>{ let a; try{a=JSON.parse($('argedit').value);}catch(e){return alert('bad JSON');}
+    <div class="row" style="margin-top:8px"><button id="argsave" style="border-color:#58a6ff;color:#58a6ff;padding:6px 16px">save args</button><button onclick="closeModal()">cancel</button></div>`;
+  openModal();
+  $('argsave').onclick=async()=>{ let a; try{a=JSON.parse($('argedit').value);}catch(e){return toast('bad JSON — fix it and try again','error');}
     await api('PATCH',`/runs/${rid}/nodes/${nid}`,{args:a});
-    $('modal').style.display='none'; clickNode(nid); };
+    closeModal(); clickNode(nid); };
 }
 async function selRun(rid){
-  if(!ALL[rid]||rid===RUN)return;
-  RUN=rid; PLANBAR_KEY=''; $('log').innerHTML=''; $('detail').textContent=''; $('detailhint').textContent='click a node';
+  if(rid===RUN)return;
+  if(!ALL[rid]){   // older run beyond the cached dozen (e.g. from the runs manager): pull it in
+    try{
+      const s=await api('GET',`/runs/${rid}`);
+      ALL[rid]={intent:s.intent,created:(RUNS_CACHE.find(x=>x.id===rid)||{}).created||0,
+                nodes:s.nodes,stats:s.stats,active:s.active,
+                phase:s.phase,constraints:s.constraints||[],plan_ready:s.plan_ready,
+                prompts:s.prompts||{},params:s.params||{},warnings:s.warnings||[],
+                pending:new Set(s.pending||[])};
+    }catch(e){ return toast('could not open that run','error'); }
+  }
+  RUN=rid; PLANBAR_KEY=''; $('log').innerHTML=''; clearDetail();
   (await api('GET',`/runs/${rid}/events`)).forEach(logLine);
   drawTabs(); planBar(); draw(); if(UI.autoFit)fit();
 }
 async function delRun(rid){
-  const active=ALL[rid]&&ALL[rid].active;
+  const known=ALL[rid]||(RUNS_CACHE||[]).find(r=>r.id===rid)||{};
+  const active=!!known.active;
   if(!confirm(active?`run ${rid} is ACTIVE — stop it and delete?`:'delete run '+rid+'?'))return;
   await api('DELETE',`/runs/${rid}${active?'?force=1':''}`); delete ALL[rid];
   toast(`run ${esc(rid)} deleted`,'ok');
@@ -569,7 +762,7 @@ async function loadTools(){
     const auto=new Set(p.auto_approve||[]);
     $('tools').innerHTML=Object.entries(t.tools||{}).map(([name,s])=>
       `<div class="trow"><span class="tname">${esc(name)}</span>
-        <span class="tmeta" title="${esc(s.desc||'')} · required: ${(s.required||[]).join(', ')||'—'}">${esc(s.desc||'')}</span>
+        <span class="tmeta" title="${esc(s.desc||'')} · required: ${esc((s.required||[]).join(', ')||'—')}">${esc(s.desc||'')}</span>
         ${s.dynamic?'<span class="tag dyn" title="runtime-registered tool">dynamic</span>':''}
         ${s.dynamic&&s.unvetted?'<span class="tag dyn" title="not vetted yet — first use shows an approval card">unvetted</span>':''}
         ${auto.has(name)?'<span class="tag" title="auto-approved — runs without a card">auto</span>':''}
@@ -580,7 +773,7 @@ async function createSkill(){
   const name=$('sk_name').value.trim(), desc=$('sk_desc').value.trim(),
         required=$('sk_args').value.split(',').map(s=>s.trim()).filter(Boolean),
         cmd=$('sk_cmd').value;
-  if(!name||!cmd.trim()) return;
+  if(!name||!cmd.trim()) return toast('a skill needs a name and a shell template','warn');
   try{
     const r=await api('POST','/skills',{name,desc,required,cmd});
     $('skillhint').textContent=`✓ ${r.created} registered — visible at the next claim`;
@@ -606,8 +799,8 @@ async function loadFiles(dir){
     $('filespath').textContent='/'+(FILESDIR||'');
     $('files').innerHTML=(FILESDIR?`<button onclick="loadFiles('')">..</button>`:'')+
       (f.entries||[]).map(e=>e.endsWith('/')
-        ?`<button onclick="loadFiles('${esc((FILESDIR?FILESDIR+'/':'')+e.slice(0,-1))}')">📁 ${esc(e)}</button>`
-        :`<button onclick="showFile('${esc((FILESDIR?FILESDIR+'/':'')+e)}')">${esc(e)}</button>`).join('')
+        ?`<button onclick="loadFiles('${q((FILESDIR?FILESDIR+'/':'')+e.slice(0,-1))}')">📁 ${esc(e)}</button>`
+        :`<button onclick="showFile('${q((FILESDIR?FILESDIR+'/':'')+e)}')">${esc(e)}</button>`).join('')
       ||'<span class="chip">empty</span>';
   }catch(e){$('files').innerHTML='<span class="chip">sandbox unreachable</span>';}
 }
@@ -615,8 +808,32 @@ async function showFile(p){
   const f=await api('GET','/workspace/file?path='+encodeURIComponent(p));
   $('modalbody').innerHTML=`<b>${esc(p)}</b>
     <textarea readonly style="min-height:300px;margin-top:6px">${esc(f.content)}</textarea>
-    <div class="row" style="margin-top:8px"><button onclick="$('modal').style.display='none'">close</button></div>`;
-  $('modal').style.display='flex';
+    <div class="row" style="margin-top:8px">
+      <button class="ok" data-p="${esc(p)}" onclick="runFromViewer(this.dataset.p)">▶ run this</button>
+      <button onclick="closeModal()">close</button>
+    </div>`;
+  openModal();
+}
+function runFromViewer(p){
+  closeModal(); dock('console');
+  $('shcmd').value=p.endsWith('.py')?`python ${p}`:p.endsWith('.sh')?`bash ${p}`:p;
+  runShell();
+}
+
+// ---------- console: run & test code in the sandbox workspace ----------
+async function runShell(){
+  const cmd=$('shcmd').value.trim();
+  if(!cmd){ toast('type a command first — e.g. <b>python main.py</b> or <b>ls</b>'); return; }
+  $('shout').innerHTML='<span style="color:var(--mut)">running…</span>';
+  const t0=Date.now();
+  try{
+    const r=await api('POST','/workspace/shell',{cmd,timeout:30});
+    const s=((Date.now()-t0)/1000).toFixed(1);
+    $('shout').textContent=`$ ${cmd}\n${r.stdout||''}`+
+      (r.stderr?`${r.stdout?'\n':''}[stderr]\n${r.stderr}`:'')+
+      `\n[exit ${r.rc} · ${s}s]`;
+    if(r.rc!==0) toast(`command exited ${r.rc} — see the console tab`,'error');
+  }catch(e){ $('shout').textContent=`$ ${cmd}\n⚠ ${e.message||e}`; }
 }
 
 // ---------- tidy tree layout (per run) ----------
@@ -663,11 +880,14 @@ function clampTitle(s){ s=String(s||''); return [s.slice(0,24), s.length>24 ? s.
 let DRAW_KEY='';
 function draw(){
   const r=ALL[RUN];
+  $('emptystate').classList.toggle('on',!r);
   // dirty-check: skip the full innerHTML rebuild when nothing visible changed.
-  // Key covers node set, states, attempts, results, hints, pending approvals and run.
+  // Key covers node set, states, attempts, results, hints, intent/args text (an
+  // edit during planning must redraw), pending approvals and run.
   const nodes=r?r.nodes||{}:{};
   const key=(RUN||'')+'|'+Object.keys(nodes).length+'|'+
-    Object.values(nodes).map(n=>n.state+(n.attempts||0)+(n.has_result?1:0)+(n.hint?'!':'')).join('.')+
+    Object.values(nodes).map(n=>n.state+(n.attempts||0)+(n.has_result?1:0)+(n.hint?'!':'')+
+      (n.intent||'')+JSON.stringify(n.args||{})).join('.')+
     '|'+[...((r&&r.pending)||[])].sort().join(',');
   if(key===DRAW_KEY)return;
   DRAW_KEY=key;
@@ -695,7 +915,7 @@ function draw(){
       const glyph=brk?(n.state==='ESCALATED'?'⚠':'⛔'):waiting?'⏳':'';
       const key=n.id, born=!SEEN.has(key); SEEN.add(key);
       const [t1,t2]=clampTitle(n.intent);
-      html+=`<g class="node ${n.state} ${need?'needsApproval':''}" data-nid="${esc(n.id)}" transform="translate(${p.x},${p.y})"><g class="nw ${born?'born':''}">
+      html+=`<g class="node ${n.state} ${need?'needsApproval':''}" data-nid="${esc(n.id)}" role="button" tabindex="0" aria-label="${esc(n.intent||n.id)} — ${esc(n.state)}" transform="translate(${p.x},${p.y})"><g class="nw ${born?'born':''}">
         <rect class="card" width="${W}" height="${H}"/>
         <rect class="rail" x="0" y="0" width="6" height="${H}"/>
         <circle class="port in" cx="0" cy="${H/2}" r="5"/><circle class="port out" cx="${W}" cy="${H/2}" r="5"/>
@@ -722,7 +942,7 @@ function draw(){
         const x0=pos[s.id].x+W,yy0=pos[s.id].y+H/2,mx=Math.max(60,(ox-x0)/2);
         html+=`<path class="edge done" d="M${x0},${yy0} C${x0+mx},${yy0} ${ox-mx},${oy+H/2} ${ox},${oy+H/2}"/>`;
       }
-      html+=`<g class="node outnode" data-out="1" transform="translate(${ox},${oy})"><g class="nw">
+      html+=`<g class="node outnode" data-out="1" role="button" tabindex="0" aria-label="run results — click to read" transform="translate(${ox},${oy})"><g class="nw">
         <rect class="card" width="${W}" height="${H}"/>
         <rect class="rail" x="0" y="0" width="6" height="${H}" style="fill:#3fb950"/>
         <circle class="port in" cx="0" cy="${H/2}" r="5"/>
@@ -789,7 +1009,6 @@ function drawAgentsPanel(){
     `<div class="acard"><span class="dot ${a.alive?'on':'off'}"></span><b>${esc(id)}</b>
      <div class="sub">${esc(a.phase)} ${a.node_id?'@ '+esc(a.node_id):''}</div>
      <div class="sub">beat ${a.age}s ago</div></div>`).join('')||'<span class="chip">none seen yet</span>');
-  $('agentcount').textContent=`agents: ${Object.values(AGENTS).filter(a=>a.alive).length}`;
 }
 let ATT_T=null;
 function attention(){
@@ -798,33 +1017,19 @@ function attention(){
   ATT_T=setTimeout(async()=>{ATT_T=null; await _attention();},250);
 }
 async function _attention(){
-  const pending=await api('GET','/approvals?status=pending');
-  const esc_=Object.values(ALL).reduce((s,r)=>s+Object.values(r.nodes||{}).filter(n=>n.state==='ESCALATED').length,0);
-  const planReady=Object.entries(ALL).filter(([_,r])=>r.plan_ready);
-  const total=pending.length+esc_+planReady.length;
-  $('attention').textContent=total
-    ? `⚑ ${total} need you — ${pending.length?`next: ${pending[0].node_id}`:planReady.length?'a plan is ready to approve':'escalated nodes'}`
-    : '⚑ 0 need you';
+  // only LIVE decisions count: a card whose run/node already moved on is history,
+  // and escalated nodes of long-dead runs used to pile up here run after run
+  const pending=(await api('GET','/approvals?status=pending')).filter(isLiveCard);
+  const plans=Object.entries(ALL).filter(([_,r])=>r.phase==='planning'&&r.plan_ready);
+  const total=pending.length+plans.length;
+  $('attention').textContent=total?`⚑ ${total} need you`:'✓ all clear';
   $('attention').className='chip'+(total?' attn':'');
-  $('attention').style.cursor=total?'pointer':'default';
-  $('attention').onclick=pending.length?()=>openApproval(pending[0])
-    :planReady.length?()=>selRun(planReady[0][0])&&fit() :null;
   problemsChip();
 }
 
-// ---------- breaks & waiting: identify, explain, jump ----------
+// ---------- breaks & waiting: identify, explain ----------
 function isBreak(n){ return n.state==='FAILED'||n.state==='BLOCKED'||n.state==='ESCALATED'; }
 function isWait(n,r){ return n.state==='WAITING'||(n.state==='PENDING'&&r.phase!=='planning'); }
-function problemNodes(){
-  // breaks first (they need fixing), then waiting — across every run
-  const out=[];
-  for(const [rid,r] of Object.entries(ALL))
-    for(const n of Object.values(r.nodes||{})){
-      if(isBreak(n)) out.push({rid,nid:n.id,state:n.state,brk:1});
-      else if(isWait(n,r)) out.push({rid,nid:n.id,state:n.state,brk:0});
-    }
-  return out.sort((a,b)=>b.brk-a.brk);
-}
 function whyText(r,n){
   // why this node is broken / waiting — the first thing to read when debugging
   const nodes=r.nodes||{};
@@ -851,30 +1056,143 @@ function whyText(r,n){
   }
   return '';
 }
-let BRK_I=0;
-function jumpProblem(){
-  const ps=problemNodes(); if(!ps.length){ BRK_I=0; return; }
-  const p=ps[BRK_I++%ps.length];
-  $('brk').title=`${p.nid} (${p.state}) — click for the next one`;
-  (async()=>{
-    if(p.rid!==RUN) await selRun(p.rid);
-    focusNode(p.nid); clickNode(p.nid);
-  })();
-}
 function focusNode(nid){
   const p=(FOREST[RUN]||{}).pos&&FOREST[RUN].pos[nid]; if(!p)return;
   view.x=vp.clientWidth/2-(p.x+W/2)*view.k; view.y=vp.clientHeight/2-(p.y+H/2)*view.k; applyView();
 }
 function problemsChip(){
-  const ps=problemNodes(), box=$('brk'); if(!box)return;
-  const brk=ps.filter(p=>p.brk).length, wait=ps.length-brk;
-  box.innerHTML=[brk?`⛔ ${brk} break${brk===1?'':'s'}`:'',
-                 wait?`<span class="w">⏳ ${wait} waiting</span>`:''].filter(Boolean).join(' · ')
-                ||'⛔ 0 breaks · <span class="w">⏳ 0 waiting</span>';
-  box.className='chip'+(brk?' brk':'');
-  box.style.cursor=ps.length?'pointer':'default';
-  box.onclick=ps.length?jumpProblem:null;
-  if(BRK_I>=ps.length) BRK_I=0;
+  // one entry per RUN with breaks, not one per node: twenty escalated nodes in
+  // one dead run is one thing to look at, not twenty "problems"
+  const box=$('brk'); if(!box)return;
+  let runs=0, waiting=0;
+  for(const r of Object.values(ALL)){
+    const nodes=Object.values(r.nodes||{});
+    if(nodes.some(isBreak)) runs++;
+    if(r.active) waiting+=nodes.filter(n=>isWait(n,r)).length;
+  }
+  box.innerHTML=[runs?`⛔ ${runs} run${runs===1?' needs':'s need'} fixing`:'',
+                 waiting?`<span class="w">⏳ ${waiting} waiting</span>`:''].filter(Boolean).join(' · ')
+                ||'✓ no breaks · nothing waiting';
+  box.className='chip'+(runs?' brk':'');
+  box.style.cursor='pointer';
+  box.setAttribute('role','button'); box.tabIndex=0;
+  box.setAttribute('aria-label','runs needing attention — open the list');
+  box.onclick=()=>showQueue();
+}
+
+// ---------- the queue: everything waiting on a human, in one list ----------
+function isLiveCard(a){
+  // stale ONLY when the node is known to have moved on; a run outside the cache
+  // may still be live (old-but-active) — never hide a decision behind that
+  const n=ALL[a.run_id]&&(ALL[a.run_id].nodes||{})[a.node_id];
+  return !n||!['DONE','FAILED','BLOCKED','ESCALATED'].includes(n.state);
+}
+function quickJump(rid,nid){
+  closeModal();
+  (async()=>{ if(rid!==RUN) await selRun(rid); focusNode(nid); clickNode(nid); })();
+}
+function openRun(rid){ closeModal(); selRun(rid); }
+async function dismissCard(id){ await decide(id,false); await showQueue(); }
+
+async function showQueue(){
+  const all=await api('GET','/approvals?status=pending');
+  const live=[], stale=[];
+  for(const a of all){ (isLiveCard(a)?live:stale).push(a); }
+  window.QCARDS=live;
+  const plans=Object.entries(ALL).filter(([_,r])=>r.phase==='planning'&&r.plan_ready);
+  const broken=Object.entries(ALL).map(([id,r])=>{
+    const nodes=Object.values(r.nodes||{});
+    return {id,intent:r.intent||'',brk:nodes.filter(isBreak),wait:nodes.filter(n=>isWait(n,r)).length};
+  }).filter(x=>x.brk.length);
+  let h='<b>⚑ what needs you</b>';
+  if(!live.length&&!plans.length&&!broken.length&&!stale.length)
+    h+=`<div class="dempty">Nothing is waiting on you.<br>Items appear here when a plan is ready to approve, an agent needs a decision, or a run breaks.</div>`;
+  if(live.length){
+    h+=`<div class="qsec">decisions — agents are parked until you answer</div>`;
+    h+=live.map((a,i)=>`<div class="qrow"><div class="qmain">
+        <div class="qtitle">${esc(a.tool||a.kind)} on <b>${esc(a.node_id)}</b></div>
+        <div class="qsub">${esc(a.run_id)} · ${esc(((ALL[a.run_id]||{}).intent||'').slice(0,70))}</div></div>
+      <div class="qact"><button class="ok" onclick="closeModal();openApproval(QCARDS[${i}])">review</button></div></div>`).join('');
+  }
+  if(plans.length){
+    h+=`<div class="qsec">plans ready for your approval</div>`;
+    h+=plans.map(([id,r])=>`<div class="qrow"><div class="qmain">
+        <div class="qtitle">${esc((r.intent||id).slice(0,70))}</div>
+        <div class="qsub">${esc(id)} · ${Object.keys(r.nodes||{}).length} planned steps — nothing runs until you approve</div></div>
+      <div class="qact"><button class="ok" onclick="openRun('${q(id)}')">review plan</button></div></div>`).join('');
+  }
+  if(broken.length){
+    h+=`<div class="qsec">runs with breaks (failed / blocked / escalated)</div>`;
+    h+=broken.map(x=>`<div class="qrow"><div class="qmain">
+        <div class="qtitle">${esc((x.intent||x.id).slice(0,70))}</div>
+        <div class="qsub">${esc(x.id)} · ⛔ ${x.brk.length} broken${x.wait?` · ⏳ ${x.wait} waiting`:''} — first: ${esc(x.brk[0].id)} (${esc(x.brk[0].state)})</div></div>
+      <div class="qact"><button onclick="quickJump('${q(x.id)}','${q(x.brk[0].id)}')">inspect</button>
+        <button onclick="openRun('${q(x.id)}')">open</button></div></div>`).join('');
+  }
+  if(stale.length){
+    h+=`<div class="qsec">old cards — the work moved on without them</div>`;
+    h+=stale.map(a=>`<div class="qrow"><div class="qmain">
+        <div class="qtitle">${esc(a.tool||a.kind)} on <b>${esc(a.node_id)}</b> — stale</div>
+        <div class="qsub">${esc(a.run_id)} · approving would not replay it; safe to dismiss</div></div>
+      <div class="qact"><button onclick="dismissCard('${q(a.id)}')">dismiss</button></div></div>`).join('');
+  }
+  $('modalbody').innerHTML=h;
+  openModal();
+}
+
+// ---------- runs manager: browse, search, clean up ----------
+let RUNS_CACHE=[], RUNF='all', RUNQ='';
+async function showRuns(){
+  RUNS_CACHE=await api('GET','/runs');
+  $('modalbody').innerHTML=`<b>runs — ${RUNS_CACHE.length} total</b>
+    <div class="filters">
+      <input id="runq" placeholder="search intent or run id…" value="${esc(RUNQ)}" oninput="RUNQ=this.value;renderRunList()">
+      <span class="fchip" data-f="all" onclick="setRunFilter('all')">all</span>
+      <span class="fchip" data-f="active" onclick="setRunFilter('active')">active</span>
+      <span class="fchip" data-f="attention" onclick="setRunFilter('attention')">needs you</span>
+      <span class="fchip" data-f="done" onclick="setRunFilter('done')">finished</span>
+    </div>
+    <div id="runlist" style="max-height:50vh;overflow:auto"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="danger" onclick="clearFinished()">clear finished runs</button>
+      <span class="stat">${esc(METRICS_TXT)}</span>
+    </div>`;
+  openModal();
+  setRunFilter(RUNF);
+}
+function setRunFilter(f){
+  RUNF=f;
+  document.querySelectorAll('#modal .fchip').forEach(c=>c.classList.toggle('on',c.dataset.f===f));
+  renderRunList();
+}
+function runHasProblem(r){ const s=r.states||{}; return (s.FAILED||0)+(s.BLOCKED||0)+(s.ESCALATED||0)>0; }
+function renderRunList(){
+  const q=(RUNQ||'').toLowerCase();
+  const rows=RUNS_CACHE.filter(r=>{
+    if(q && !(r.intent||'').toLowerCase().includes(q) && !r.id.includes(q)) return false;
+    if(RUNF==='active') return r.active;
+    if(RUNF==='attention') return r.plan_ready||runHasProblem(r);
+    if(RUNF==='done') return !r.active;
+    return true;
+  });
+  $('runlist').innerHTML=rows.map(r=>{
+    const s=r.states||{}, total=Object.values(s).reduce((a,b)=>a+b,0), done=s.DONE||0;
+    const brk=(s.FAILED||0)+(s.BLOCKED||0)+(s.ESCALATED||0);
+    const color=r.plan_ready?'#e3b341':r.active?'#58a6ff':brk?'#f85149':(done===total&&total?'#3fb950':'#8b949e');
+    return `<div class="qrow"><div class="qmain">
+      <div class="qtitle"><span class="dot" style="background:${color}"></span>${esc((r.intent||r.id).slice(0,80))}</div>
+      <div class="qsub">${esc(r.id)} · ${new Date(r.created*1000).toLocaleString()} · ${done}/${total} steps done${brk?` · ⛔ ${brk}`:''}${r.active?' · running':''}${r.plan_ready?' · plan ready':''}</div></div>
+      <div class="qact"><button class="ok" onclick="openRun('${q(r.id)}')">open</button>
+        <button class="danger" onclick="delRun('${q(r.id)}').then(showRuns,showRuns)">delete</button></div></div>`;
+  }).join('')||'<div class="dempty">no runs match</div>';
+}
+async function clearFinished(){
+  const done=RUNS_CACHE.filter(r=>!r.active);
+  if(!done.length) return toast('no finished runs to clear');
+  if(!confirm(`Delete ${done.length} finished run${done.length===1?'':'s'}? This cannot be undone.`)) return;
+  for(const r of done) await api('DELETE','/runs/'+r.id);
+  toast(`✓ ${done.length} finished run${done.length===1?'':'s'} deleted`,'ok');
+  await refreshRuns(); await showRuns();
 }
 
 // ---------- pan / zoom ----------
@@ -916,33 +1234,40 @@ function renderResult(v){
 function showHelp(){
   $('modalbody').innerHTML=`<b>how the harness works</b>
   <div style="margin-top:6px;color:var(--dim);font-size:var(--fs-sm);line-height:1.6">
-  <b style="color:var(--fg)">1 · Ask.</b> Hit ＋, type one sentence —
+  <b style="color:var(--fg)">1 · Ask.</b> Hit <b>＋ New run</b> (or press <b>N</b>), type one sentence —
   <i>tell me about…</i>, <i>write a research paper on…</i>, <i>add tests to…</i>.<br>
   <b style="color:var(--fg)">2 · Approve the plan.</b> Agents decompose your request into atomic steps
-  (a decision-tree-like DAG you can watch grow) — <b>nothing executes yet</b>. The plan bar lets you add
-  constraints (<i>ignore methodology</i>, <i>discuss cost</i>) and <b>✏️ break down further</b> re-plans any
-  node. Hit <b>✔ start</b> when the plan looks right.<br>
-  <b style="color:var(--fg)">3 · Watch it work bottom-up.</b> Agents (colored chips) ride the wires:
-  leaves gather 🔍🌐, then each ✍️ writer condenses what its neighbours found — the train of thought
-  climbs until the <b>head node holds the final answer</b>. Rail colors: <span style="color:#58a6ff">blue</span> running ·
+  (a DAG you can watch grow) — <b>nothing executes yet</b>. The plan bar lets you add constraints
+  (<i>ignore methodology</i>, <i>discuss cost</i>), edit any step, or add branches. Hit
+  <b>✔ plan is good</b> when it looks right.<br>
+  <b style="color:var(--fg)">3 · Watch it work bottom-up.</b> Colored agents ride the wires:
+  leaves gather 🔍🌐, then each ✍️ writer condenses its neighbours' findings until the
+  <b>head (leftmost) node holds the final answer</b>. Click any node → the <b>inspector</b>
+  dock tab shows its intent, status, why it is waiting or broken, and its output.<br>
+  <b style="color:var(--fg)">4 · Read.</b> <b>📄 output</b> in the run bar (or the green RESULTS node)
+  holds the final answer — download, copy, or run again from there.<br>
+  <b style="color:var(--fg)">When something needs you</b> — the <b>⚑ need you</b> button turns yellow:
+  click it for a list of plans to approve, agent decisions, and broken runs, each with a jump button.
+  The <b>⛔</b> chip counts <i>runs</i> with breaks (not every node) and opens the same list.<br>
+  <b style="color:var(--fg)">Runs</b> — the tabs switch between recent runs; <b>runs (N)</b> opens the
+  manager: search, filter (active / needs you / finished), delete one, or clear finished runs in bulk.<br>
+  <b style="color:var(--fg)">Colors</b> — <span style="color:#58a6ff">blue</span> running ·
   <span style="color:#3fb950">green</span> done · <span style="color:#d29922">amber</span> waiting ·
   <span style="color:#f85149">red</span> failed · <span style="color:#bc4cf0">purple</span> needs a decision.<br>
-  <b style="color:var(--fg)">Breaks &amp; waiting</b> — broken nodes (failed/blocked/escalated) get a ⛔/⚠ badge and a
-  tinted card, and their downstream wires turn red-dashed; waiting nodes show ⏳. The <b>⛔ · ⏳</b> chip in the
-  header counts them across all runs and click-jumps through them one by one; the node inspector's
-  <b>why</b> row says what each one is waiting on or breaking.<br>
-  <b style="color:var(--fg)">4 · Read.</b> Click the <b>head (leftmost) node</b> or the 📄 RESULTS node for the
-  final answer — download, copy, or re-run from there. Every page used was actually read
-  (📖 read vs 🔗 link-only on searches), and sources are listed at the end.<br>
-  <b style="color:var(--fg)">Controls</b> — drag background to pan · wheel to zoom · <i>fit all</i> recenters ·
-  click a card for details + its readable result · tabs switch runs · ✕ deletes a run. The <b>🛠 developer</b>
-  section below the graph keeps live agents + the event log (hide it in ⚙ settings).<br>
+  <b style="color:var(--fg)">Controls</b> — drag the background to pan · scroll to zoom · <b>fit</b>
+  recenters · <b>N</b> new run · <b>F</b> fit · <b>?</b> this help · <b>Esc</b> closes any dialog.
+  Every dialog closes with ✕, Esc or a click outside it.<br>
+  <b style="color:var(--fg)">Dock</b> — <b>inspector</b> (selected node) · <b>tools &amp; skills</b>
+  (register new skills; first use needs approval) · <b>files</b> (sandbox workspace) ·
+  <b>▶ console</b> (run &amp; test the produced code in the sandbox) ·
+  <b>activity</b> (live agents + full event log).<br>
   <b style="color:var(--fg)">Settings (⚙)</b> — theme, font size, animations, auto-fit, plus server-wide
   resource limits (agents, LLM-call and time budgets, repairs) saved live.<br>
-  <b style="color:var(--fg)">Safety rails</b> — per-run budgets (max LLM calls / seconds / depth / nodes) with a
-  governor that terminates (keeps work) on breach; full event audit in the log panel and <i>events.jsonl</i>.</div>
-  <div class="row" style="margin-top:10px"><button onclick="$('modal').style.display='none'">got it</button></div>`;
-  $('modal').style.display='flex';
+  <b style="color:var(--fg)">Safety rails</b> — per-run budgets (max LLM calls / seconds / depth / nodes)
+  with a governor that terminates (keeps finished work) on breach; full audit trail in
+  <b>activity</b> and <i>events.jsonl</i>.</div>
+  <div class="row" style="margin-top:10px"><button onclick="closeModal()">got it</button></div>`;
+  openModal();
 }
 let LASTOUT='';
 async function fetchNode(rid,nid){
@@ -980,15 +1305,17 @@ function ktree(k,d){
     <b style="font-size:var(--fs-sm)">${esc(k.id)}</b> · ${esc(k.intent||'')} ${own}</div>`+rows;
 }
 async function showKnowledge(){
-  if(!RUN)return;
-  const k=await fetch(`/runs/${RUN}/knowledge`).then(r=>r.json());
+  if(!RUN) return toast('no run selected','warn');
+  let k;
+  try{ k=await fetch(`/runs/${RUN}/knowledge`).then(r=>r.json()); }
+  catch(e){ return toast('could not load the knowledge tree','error'); }
   const rows=(k.knowledge||[]).map(t=>ktree(t,0)).join('')||'nothing yet — knowledge accumulates as branches finish';
   $('modalbody').innerHTML=`<b>🌳 knowledge tree — what the run knows so far</b>
     <div style="margin-top:8px;max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:#0d1420;font-size:var(--fs-sm)">${rows}</div>`;
-  $('modal').style.display='flex';
+  openModal();
 }
 async function showOutput(){
-  const r=ALL[RUN]; if(!r)return;
+  const r=ALL[RUN]; if(!r)return toast('no run selected','warn');
   const head=await headText(r);
   let body=head;
   if(!body){   // no head text: render every result the run produced (fetched on demand)
@@ -1004,8 +1331,8 @@ async function showOutput(){
       <button onclick="copyOutput(this)" title="copy the answer to the clipboard">⧉ copy</button>
       <button onclick="downloadTemplate()" title="save this run's plan as a reusable template DAG (paste into ＋ → template DAG)">⬇ template</button>
       ${r.intent?`<button onclick="rerun()" title="start a fresh run with the same request">⟳ run again</button>`:''}
-      <button onclick="$('modal').style.display='none'">close</button></div>`;
-  $('modal').style.display='flex';
+      <button onclick="closeModal()">close</button></div>`;
+  openModal();
 }
 function downloadOutput(){
   const r=ALL[RUN];
@@ -1027,7 +1354,7 @@ async function copyOutput(btn){
 }
 async function rerun(){
   const r=ALL[RUN]; if(!r||!r.intent)return;
-  $('modal').style.display='none';
+  closeModal();
   const res=await api('POST','/runs',{intent:r.intent});
   await refreshRuns(); selRun(res.run_id);
 }
@@ -1055,11 +1382,11 @@ async function clickNode(nid){
      ${n.result!=null?`<div style="margin-top:8px;border-top:1px solid var(--line);padding-top:6px;color:var(--fg);white-space:pre-wrap">${esc(renderResult(n.result))}</div>`:''}
      ${r.phase==='planning'&&['PENDING','WAITING'].includes(n.state)
         ?`<div style="margin-top:8px">${n.tool?`<div class="chip" style="margin-bottom:6px">held — runs after you approve the plan</div><br>`:''}
-          <button onclick="addBranch('${nid}')" title="add a sub-branch under this node — the LLM reasons it out from the neighbor context">＋ add a branch here</button>
-          <button onclick="editIntent('${rid}','${nid}')" title="rewrite this node's instruction">✎ edit intent</button>
-          ${n.tool?`<button onclick="editArgs('${rid}','${nid}')" title="edit this node's tool arguments as JSON">⚙ args</button>`:''}
-          <button onclick="replanNode('${rid}','${nid}')" title="delete this subtree and let the planner break it down again (against your constraints)">✏️ break down further</button></div>`:''}
-     ${['ESCALATED','FAILED'].includes(n.state)?`<div style="margin-top:8px"><button onclick="retry('${rid}','${nid}')">fix &amp; retry</button></div>`:''}`;
+          <button onclick="addBranch('${q(nid)}')" title="add a sub-branch under this node — the LLM reasons it out from the neighbor context">＋ add a branch here</button>
+          <button onclick="editIntent('${q(rid)}','${q(nid)}')" title="rewrite this node's instruction">✎ edit intent</button>
+          ${n.tool?`<button onclick="editArgs('${q(rid)}','${q(nid)}')" title="edit this node's tool arguments as JSON">⚙ args</button>`:''}
+          <button onclick="replanNode('${q(rid)}','${q(nid)}')" title="delete this subtree and let the planner break it down again (against your constraints)">✏️ break down further</button></div>`:''}
+     ${['ESCALATED','FAILED'].includes(n.state)?`<div style="margin-top:8px"><button onclick="retry('${q(rid)}','${q(nid)}')">fix &amp; retry</button></div>`:''}`;
 }
 async function retry(rid,nid){await api('POST',`/runs/${rid}/patch`,{ops:[{op:"retry_node",node_id:nid}],reason:"user fix"});}
 function openApproval(a){
@@ -1082,20 +1409,20 @@ function openApproval(a){
     <details style="margin:6px 0"><summary style="cursor:pointer;color:var(--dim)">edit the plan as JSON (advanced)</summary>
       <textarea id="modargs" style="min-height:160px;margin-top:4px">${esc(JSON.stringify(editable,null,2))}</textarea></details>
     <div class="row" style="margin-top:8px">
-      <button style="border-color:#3fb950;color:#3fb950;padding:7px 18px" onclick="decide('${a.id}',true)">✔ approve — go ahead</button>
-      <button style="border-color:#f85149;color:#f85149;padding:7px 18px" onclick="decide('${a.id}',false)">✖ reject — rethink</button>
-      <button onclick="$('modal').style.display='none'">later</button></div>`;
-  $('modal').style.display='flex';
+      <button style="border-color:#3fb950;color:#3fb950;padding:7px 18px" onclick="decide('${q(a.id)}',true)">✔ approve — go ahead</button>
+      <button style="border-color:#f85149;color:#f85149;padding:7px 18px" onclick="decide('${q(a.id)}',false)">✖ reject — rethink</button>
+      <button onclick="closeModal()">later</button></div>`;
+  openModal();
 }
 async function decide(id,ok){
   let args;
   const ta=$('modargs');
-  if(ok){ try{args=JSON.parse(ta.value);}catch(e){return alert('bad JSON');} }
+  if(ok){ try{args=JSON.parse(ta.value);}catch(e){return toast('bad JSON — fix it and try again','error');} }
   const body = ok ? {decision:'approve',args} : {decision:'reject'};
   const r=await api('POST',`/approvals/${id}`,body);
   logLine({level:r.status==='done'?'info':'warn',msg:`approval ${id}: ${r.status}`});
   toast(ok?'✔ approved — the agent continues':'✖ rejected — the agent rethinks', ok?'ok':'warn');
-  $('modal').style.display='none'; attention();
+  closeModal(); attention();
 }
 
 // ---------- settings panel ----------
@@ -1110,7 +1437,6 @@ function showSettings(){
     ${setRow('font size','root font scale — scales the whole UI (12–22px)',`<input id="set_font" type="number" min="12" max="22" value="${UI.font}">`)}
     ${setRow('animations','node pulses, agent movement, transitions',`<label class="switch"><input id="set_anim" type="checkbox" ${UI.anim?'checked':''}><span class="track"></span></label>`)}
     ${setRow('auto-fit graph','recenter when switching runs',`<label class="switch"><input id="set_autofit" type="checkbox" ${UI.autoFit?'checked':''}><span class="track"></span></label>`)}
-    ${setRow('developer panel','live agents &amp; event log below the graph',`<label class="switch"><input id="set_dev" type="checkbox" ${UI.devOpen?'checked':''}><span class="track"></span></label>`)}
     <div class="setsec">resources &amp; safety — server-wide, saved live (values are clamped server-side)</div>
     ${setRow('max agents','parallel workers (1–32)',`<input id="set_agents" type="number" min="1" max="32" value="${p.max_agents??''}">`)}
     ${setRow('max LLM calls / run','budget governor limit',`<input id="set_llm" type="number" min="10" max="100000" value="${p.max_llm_calls??''}">`)}
@@ -1120,14 +1446,13 @@ function showSettings(){
     <div class="row" style="margin-top:12px">
       <button class="primary" onclick="saveSettings()">save limits</button>
       <button onclick="resetSettings()">reset appearance</button>
-      <button onclick="$('modal').style.display='none'">close</button>
+      <button onclick="closeModal()">close</button>
       <span class="chip" id="sethint"></span></div>`;
-  $('modal').style.display='flex';
+  openModal();
   $('set_theme').onchange=e=>saveUI({theme:e.target.value});
   $('set_font').onchange=e=>saveUI({font:Math.min(22,Math.max(12,+e.target.value||16))});
   $('set_anim').onchange=e=>saveUI({anim:e.target.checked});
   $('set_autofit').onchange=e=>saveUI({autoFit:e.target.checked});
-  $('set_dev').onchange=e=>saveUI({devOpen:e.target.checked});
 }
 async function saveSettings(){
   const patch={max_agents:+$('set_agents').value,max_llm_calls:+$('set_llm').value,
@@ -1142,7 +1467,7 @@ async function saveSettings(){
 function resetSettings(){ saveUI({...SETDEF}); toast('appearance reset to defaults','ok'); }
 
 // ---------- new run ----------
-let RUNTAB=0;
+let RUNTAB=0; const RUNTAB_DRAFT=[null,null];   // per-tab drafts: switching tabs must not eat typed text
 function newRun(){
   $('modalbody').innerHTML=`<b>new run</b>
     <div class="row" style="margin:8px 0"><button class="tabbtn on" id="tabintent" onclick="runTab(0)">intent (LLM decomposes)</button><button class="tabbtn" id="tabtpl" onclick="runTab(1)">template DAG</button></div>
@@ -1152,14 +1477,16 @@ function newRun(){
       <button onclick="$('rtext').value=this.dataset.v" data-v="write a short research paper on mixture-of-experts routing in transformers, with references">research paper on MoE</button>
       <button onclick="$('rtext').value=this.dataset.v" data-v="research the main approaches to LLM quantization and write a summary with comparisons">LLM quantization survey</button>
     </div>
-    <div class="row" style="margin-top:8px"><button onclick="submitRun()">create run</button><button onclick="$('modal').style.display='none'">cancel</button>
+    <div class="row" style="margin-top:8px"><button onclick="submitRun()">create run</button><button onclick="closeModal()">cancel</button>
     <span class="chip" id="runhint"></span></div>`;
-  runTab(0); $('modal').style.display='flex';
+  runTab(0); openModal();
 }
 function runTab(i){
+  const box=$('rtext'); if(box) RUNTAB_DRAFT[RUNTAB]=box.value;
   RUNTAB=i; $('tabintent').className='tabbtn'+(i?'':' on'); $('tabtpl').className='tabbtn'+(i?' on':'');
   $('runhint').textContent=i?'validated on import; runs unaided when tools are auto-approved':'one sentence; the LLM decomposes it into a DAG';
-  $('rtext').value=i?JSON.stringify({nodes:[
+  box.value=RUNTAB_DRAFT[i]!==null?RUNTAB_DRAFT[i]
+    :i?JSON.stringify({nodes:[
     {id:"w",intent:"write welcome file",tool:"write_file",args:{path:"hello.txt",content:"hi from the harness\n"}},
     {id:"r",intent:"show the file",tool:"shell",args:{cmd:"cat hello.txt"},deps:["w"]}]},null,2)
     :'';
@@ -1167,12 +1494,13 @@ function runTab(i){
   $('examples').style.display=i?'none':'flex';
 }
 async function submitRun(){
-  const v=$('rtext').value.trim(); if(!v)return;
+  const v=$('rtext').value.trim(); if(!v)return toast('describe the run first — one sentence is enough','warn');
   let body;
   if(RUNTAB===0){ body={intent:v}; }
-  else { try{body=JSON.parse(v);}catch(e){return alert('bad JSON');} }
+  else { try{body=JSON.parse(v);}catch(e){return toast('bad JSON — fix it and try again','error');} }
   const r=await api('POST','/runs',body);
-  $('modal').style.display='none';
+  RUNTAB_DRAFT[0]=RUNTAB_DRAFT[1]=null;
+  closeModal();
   toast(`✓ run ${esc(r.run_id)} created — ${RUNTAB===0?'agents are planning it now':'running the template'}`,'ok');
   await refreshRuns(); selRun(r.run_id);
 }
@@ -1182,7 +1510,12 @@ function logLine(e){const t=e.ts?new Date(e.ts*1000).toLocaleTimeString():new Da
   $('log').prepend(d); while($('log').children.length>150)$('log').lastChild.remove();
   // surface failures as toasts too (deduped) — budget kills escalations must not hide in a log
   if(e.level==='error'&&e.msg&&e.msg!==LAST_ERR_TOAST){LAST_ERR_TOAST=e.msg;toast('⛔ '+esc(e.msg),'error',7000);}}
-boot();
+// deep links to the dialogs (#runs #queue #help #settings #output #knowledge #new)
+function routeHash(){ const m={runs:showRuns,queue:showQueue,help:showHelp,settings:showSettings,
+  output:showOutput,knowledge:showKnowledge,new:newRun}; (m[location.hash.slice(1)]||(()=>{}))(); }
+addEventListener('hashchange',routeHash);
+boot().catch(e=>{ $('health').textContent='⚠ core unreachable';
+  toast('⚠ core unreachable — is the server running?','error',8000); }).finally(routeHash);
 </script>
 </body>
 </html>

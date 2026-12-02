@@ -213,11 +213,6 @@ def ready_nodes(nodes: dict[str, Node], resilient: Iterable[str] = ()) -> list[N
     return out
 
 
-def inputs_for(nodes: dict[str, Node], node: Node) -> dict[str, Any]:
-    """Blackboard stand-in: a node sees its dependencies' results."""
-    return {d: nodes[d].result for d in node.deps if d in nodes}
-
-
 def _dig(result: Any, path: str) -> Any:
     cur = result
     for part in path.split("."):

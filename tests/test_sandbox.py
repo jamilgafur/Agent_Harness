@@ -196,3 +196,40 @@ def test_confined_rejects_same_prefix_sibling_escape(tmp_path, monkeypatch):
     with pytest.raises(HTTPException):
         sb._confined("../ws_evil/x.txt")
     assert sb._confined("sub/../x.txt") == ws / "x.txt"
+
+
+def test_run_shell_bounds_output_and_kills_runaways(tmp_path, monkeypatch):
+    """"yes" used to buffer unbounded output in RAM until OOM. The runner must
+    cap output, kill the process (group) at the cap, and still honor timeouts."""
+    monkeypatch.setattr(sb, "WORKSPACE", tmp_path)
+    r = sb._run_shell("echo hi; echo err >&2; exit 3", 10)
+    assert r == {"rc": 3, "stdout": "hi\n", "stderr": "err\n"}
+    r = sb._run_shell("yes xxxxxxxxxx", 30)          # runaway dies at the cap, fast
+    assert "killed: output limit" in r["stderr"] and len(r["stdout"]) <= sb.MAX_OUT + 200
+    r = sb._run_shell("sleep 30", 1)                 # timeout guides the repair loop
+    assert r["rc"] == -1 and r["stdout"] == "" and "timeout after 1s" in r["stderr"]
+    assert "py_compile" in r["stderr"]               # GUI/interactive code: verify, don't rerun
+
+
+def test_big_output_spills_to_disk_and_read_file_pages(tmp_path, monkeypatch):
+    """context-mode's contract: the reply stays small while the whole output
+    lands on disk and stays reachable through offset/limit reads."""
+    monkeypatch.setattr(sb, "WORKSPACE", tmp_path)
+    r = sb._run_shell("seq 1 5000", 10)              # ~23 KB — over the reply cap
+    assert "spill" in r and r["chars"] > sb.MAX_OUT  # full text stored…
+    assert len(r["stdout"]) <= sb.MAX_OUT + 200      # …reply stays small
+    page = sb.read_file(sb.ReadReq(path=r["spill"], offset=100, limit=10))
+    assert page["lines"] == 10 and page["next_offset"] == 110
+    assert page["lines_total"] == 5001               # section header + 5000 rows
+    whole = sb.read_file(sb.ReadReq(path=r["spill"]))
+    assert "5000" in whole["content"] and "next_offset" not in whole
+
+
+def test_read_file_pages_lines_and_clamps(tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "WORKSPACE", tmp_path)
+    (tmp_path / "big.txt").write_text("\n".join(f"line {i}" for i in range(1, 101)))
+    r = sb.read_file(sb.ReadReq(path="big.txt", offset=51, limit=2))
+    assert r["content"] == "line 51\nline 52" and r["next_offset"] == 53
+    assert r["lines_total"] == 100
+    past = sb.read_file(sb.ReadReq(path="big.txt", offset=500, limit=2))
+    assert past["content"] == "" and past["lines"] == 0 and "next_offset" not in past

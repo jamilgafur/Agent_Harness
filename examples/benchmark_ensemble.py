@@ -106,8 +106,8 @@ def report(results: dict[str, list[dict]], n: int, rounds: int) -> str:
              "|---|---|---|---|"]
     for name, rows in results.items():
         acc = f"{sum(r['ok'] for r in rows)}/{len(rows)}"
-        calls = sum(r["calls"] for r in rows) / len(rows)
-        secs = sum(r["seconds"] for r in rows) / len(rows)
+        calls = sum(r["calls"] for r in rows) / (len(rows) or 1)   # empty suite: no ZeroDivisionError
+        secs = sum(r["seconds"] for r in rows) / (len(rows) or 1)
         lines.append(f"| {name} | {acc} | {calls:.1f} | {secs:.1f} |")
     cfg = {"baseline": (1, 0), "sampled": (n, 0), "debated": (n, rounds)}
     checks = []

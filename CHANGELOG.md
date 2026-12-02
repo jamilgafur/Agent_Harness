@@ -7,6 +7,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Context compression (`compress.py`)** — inspired by headroom: tool output
+  is squashed before it enters any LLM prompt (judge, synthesis material,
+  decomposition brief). Logs reduce to severity-relevant lines with
+  "... <N lines omitted>" seams and error lines kept byte-for-byte; repeated
+  JSON array rows crush to a representative sample with a count footer;
+  tracebacks and error dumps pass through untouched. Deterministic, local,
+  zero dependencies.
+- **Small replies + spill files + paged reads** — inspired by context-mode and
+  opencode's read tool: a big `/shell` output replies with head+tail plus a
+  `.spill/<hash>.txt` handle, so the whole output stays on disk and reachable;
+  `read_file` now takes `offset`/`limit` (line pages) and reports
+  `lines_total`/`next_offset`; `_clip` keeps the tail (where errors land), not
+  just the head. The sandbox capture bound moved to 256 KB (runaways are still
+  killed) while replies stay at 20 KB.
+- **Measured token usage** — the LLM clients accumulate the provider's own
+  `prompt_eval_count`/`eval_count` (Ollama) and `usage` (OpenAI-compat)
+  counts; each node report carries its per-node delta, run stats and
+  `GET /metrics` total it, and the UI metrics chip shows it.
+
 - **Self-evolution: composed capabilities + cross-run lessons (`evolve.py`)** —
   the harness now adapts and grows as intents change. (1) *Self-composing*: a
   plan or exec naming a tool the registry lacks is a capability GAP, not a
@@ -180,7 +199,71 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Each entry replays a measured live failure; the regression suite pins it.
 
+#### UI, approvals & startup
+
+- **A plan edit no longer freezes claiming for every run.** "Break down
+  further" deleted a subtree while other branches' nodes still depended on it
+  (`Known material` wiring); the dangling dep raised `KeyError` in the claim
+  sweep — one request that walks **all** runs — so every agent stopped getting
+  work. Replan now strips dead dep references from every surviving node
+  (`test_replan_strips_deps_into_the_deleted_subtree`).
+- **Approving a card twice no longer runs the tool twice.** Two decisions on
+  one card (double-click, second tab) both passed the pending check before
+  either executed; `decide` now reserves the card before its first await and
+  the loser gets 409 (`test_two_decisions_on_one_card_run_the_tool_once`).
+- **Agents no longer wedge 30 minutes on dead cards.** `_wait` polls until
+  `APPROVAL_TIMEOUT`, but core marks a card `stale` when the node moved on or
+  the run was deleted — the agent now gives up immediately
+  (`test_approval_wait_stops_on_stale_card`).
+- **UI XSS sinks closed.** `esc()` did not escape quotes, so a file name, a
+  template-DAG node id, or a discovered tool's `required` arg could break out
+  of an inline `onclick` string or a `title` attribute and run JavaScript in
+  the app origin. Values embedded in inline JS strings now go through `q()`
+  (JS-string escaping — HTML entity escaping is not enough there, the browser
+  decodes attributes before the JS runs).
+- **UI survives a restarting core.** `boot()` no longer dead-ends when `/health`
+  is unreachable at load (the reconnect loop was never armed and buttons failed
+  silently); `api()` reports network failures instead of swallowing them.
+- **The "⚑ need you" queue no longer crashes past 12 cached runs** (unguarded
+  `ALL[run_id]` dereference) and **the canvas redraws after intent/args edits**
+  (the dirty-check key ignored text changes, so edits looked unsaved).
+- **Fresh clones start.** `compose.yaml` no longer hardcodes a machine-specific
+  tailnet bind (it lives in the gitignored `docker-compose.override.yml` now),
+  `.env.example` ships a usable `CODE_SERVER_PASSWORD`, and the quickstart says
+  `cp .env.example .env`.
+- **`/shell` output is bounded.** `capture_output` buffered a runaway
+  command (`yes`, a huge build log) in RAM until the container OOMed; the
+  sandbox now reads both pipes with a byte cap and kills the process group at
+  the cap or the timeout (`test_run_shell_bounds_output_and_kills_runaways`).
+- **The shipped `doc_writer` example no longer escapes the workspace.** Its
+  `startswith(ws)` check passed `ws_evil/x`, and an absolute `output` argument
+  (`ws / abs = abs`) wrote anywhere on disk — now confined with
+  `is_relative_to`, like the sandbox itself.
+- **`chat_json`'s repair round-trip is regression-tested** (bad JSON → error
+  fed back → corrected JSON; repairs exhausted → `None`), and the benchmark
+  scripts no longer `ZeroDivisionError` on an empty task slice.
+- **CI lints `examples/` too**, releases tag `v0.1.0` (not `vv0.1.0` — the
+  metadata-action prefix doubled the `v`), and dependabot watches the Docker
+  base image. Five pre-existing ruff violations in the WIP are fixed, so lint
+  is green again.
+- **Accessibility/clearness**: keyboard activation and focus rings for tabs,
+  graph nodes and chips (`role="button"`, Enter/Space, `:focus-visible`), a
+  focus trap and focus restore in dialogs, `aria-live` toasts, `null%` metrics
+  chip shows `—`, the partial-plan button says what it actually does, and the
+  help lists the ▶ console dock tab.
+
 #### Plan shaping
+
+- **Code deliverables now get one complete file and run instructions.** The
+  live calculator run's family of failures (sink prose and multi-block answers
+  landing as `main.py`): when the deliverable is a `.py` file, the sink's ask
+  is shaped to "output ONE complete self-contained file in a single fenced
+  code block, and say how to run it" — matching what `intent-e2e.sh` T1
+  asserts the answer must contain (`test_shape_children_code_deliverable_asks_one_file_and_run_instructions`).
+- **Timeouts teach the repair loop instead of burning it.** A planned
+  `python calculator/main.py` on a GUI/interactive app hung 30s, timed out,
+  and re-ran the same command until the attempts were gone; the timeout error
+  now names the headless alternative (`python -m py_compile`).
 
 - **Plans no longer use one tool for everything.** The decomposition example now
   shows two different tools instead of repeating the registry's first one — the

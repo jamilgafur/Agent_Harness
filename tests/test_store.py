@@ -1,7 +1,6 @@
 """Store: WAL + zlib-compressed snapshots, legacy-plain-JSON fallback."""
 import json
 import sqlite3
-import zlib
 
 from harness.models import Node
 from harness.store import Store
@@ -22,7 +21,7 @@ def test_roundtrip_compresses_and_restores(tmp_path):
     Store(db).save_run(_run())
     # the nodes column must actually be compressed (zlib magic 0x78), not plain JSON
     raw = sqlite3.connect(db).execute("SELECT nodes FROM runs WHERE id='r1'").fetchone()[0]
-    assert isinstance(raw, (bytes, bytearray)) and json.loads is not None
+    assert isinstance(raw, (bytes, bytearray))
     assert raw[:1] == b"\x78", "nodes column should be a zlib stream"
     loaded = Store(db).load_runs()
     n = loaded["r1"]["nodes"]
@@ -48,6 +47,36 @@ def test_wal_mode_active(tmp_path):
     assert sqlite3.connect(db).execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
-def test_compress_decompress_symmetry_is_lossless():
-    blob = zlib.compress(json.dumps({"a": [1, 2, 3] * 100}).encode())
-    assert json.loads(zlib.decompress(blob)) == {"a": [1, 2, 3] * 100}
+def test_concurrent_access_is_serialized(tmp_path):
+    """One shared sqlite connection, FastAPI threadpool callers: interleaved
+    statements used to return garbage rows (json.loads(None) -> 500s whenever
+    the UI fetched runs in parallel). Reads+writes from many threads must not
+    corrupt each other."""
+    import threading
+    st = Store(tmp_path / "t.db")
+    st.save_run(_run())
+    st.save_approval({"id": "a1", "run_id": "r1", "node_id": "root", "tool": "shell",
+                      "args": {"cmd": "true"}, "status": "pending", "result": None,
+                      "created": 1.0, "kind": "exec", "attempts": 0})
+    errs = []
+
+    def reader():
+        for _ in range(60):
+            try:
+                st.approvals("pending"), st.load_runs(), st.events("r1")
+            except Exception as e:          # noqa: BLE001 — the point is no raise at all
+                errs.append(e)
+                return
+
+    def writer(tag):
+        for i in range(60):
+            st.save_approval({"id": f"w{tag}-{i}", "run_id": "r1", "node_id": "root",
+                              "tool": "shell", "args": {"cmd": "true"},
+                              "status": "done", "result": None, "created": 2.0,
+                              "kind": "exec", "attempts": 0})
+    ts = ([threading.Thread(target=reader) for _ in range(8)]
+          + [threading.Thread(target=writer, args=(t,)) for t in range(2)])
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs, f"concurrent store access raised: {errs[:3]}"
+    assert len(st.approvals()) == 121

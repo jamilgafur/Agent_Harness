@@ -56,7 +56,7 @@ def _gap_prompt(gap: dict[str, Any]) -> str:
 def compose_skill(gap: dict[str, Any], cfg: dict[str, Any]) -> SkillIn:
     """One LLM call turns a capability gap into a validated SkillIn whose name is
     the tool name the plan already used. gap: {tool, intent, args (names), available}."""
-    from .llm import make_llm          # lazy: importable with no runner configured
+    from .llm import make_llm  # lazy: importable with no runner configured
 
     tool = str(gap.get("tool") or "").strip()
     if not SKILL_NAME.match(tool):

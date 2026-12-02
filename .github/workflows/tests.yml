@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
       - run: pip install ruff
       - name: ruff
-        run: ruff check harness tests
+        run: ruff check harness tests examples
 
   tests:
     runs-on: ubuntu-latest

@@ -100,6 +100,8 @@ class ResultIn(BaseModel):
     result: Any | None = None
     hint: str = ""
     llm_calls: int = 0
+    tokens_in: int = 0       # measured usage since the node's last report
+    tokens_out: int = 0
     agent_id: str = ""
 
 
@@ -124,6 +126,11 @@ class ExecIn(BaseModel):
     node_id: str
     tool: str
     args: dict[str, Any] = {}
+
+
+class ShellIn(BaseModel):
+    cmd: str
+    timeout: int = 30
 
 
 class DecisionIn(BaseModel):

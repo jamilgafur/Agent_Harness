@@ -629,6 +629,84 @@ def test_shape_children_writes_the_named_output_from_the_sink():
     assert w["deps"] == [1]                                             # after the sink
 
 
+def test_shape_children_code_deliverable_asks_one_file_and_run_instructions():
+    """Live calculator family: the sink emitted several fenced blocks and only
+    the largest landed in main.py — the ask never said 'one complete file' — and
+    T1's 'answer names how to run it' was never requested by the plan."""
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]},
+             "write_file": {"required": ["path", "content"]}}
+    out = {"children": [
+        {"intent": "specify calculator functionalities", "tool": "web_search",
+         "args": {"query": "q"}, "deps": [], "success_predicate": "ok"},
+        {"intent": "integrate UI and calculator logic", "tool": "llm", "deps": [0],
+         "success_predicate": "covers"}]}
+    node = {"id": "root", "depth": 0,
+            "intent": "create a python app with a good UI for a calculator app"}
+    kids = a._shape_children(out, node, tools, resolve_params({}))["children"]
+    sink = [c for c in kids if c.get("tool") == "llm"][0]
+    assert "single fenced code block" in sink["intent"]
+    assert "how to run it" in sink["intent"]
+    # a named .py deliverable gets the same ask…
+    out2 = {"children": [{"intent": "solve it", "tool": "llm", "deps": [],
+                          "success_predicate": "ok"}]}
+    kids2 = a._shape_children(
+        out2, {"id": "root", "depth": 0,
+               "intent": "solve the puzzle and write the solver to solver.py"},
+        tools, resolve_params({}))["children"]
+    assert any("how to run it" in c["intent"] for c in kids2 if c.get("tool") == "llm")
+    # …but a prose deliverable does not — the report is the point
+    kids3 = a._shape_children(
+        out2, {"id": "root", "depth": 0,
+               "intent": "write the report to data-lab/report.md"},
+        tools, resolve_params({}))["children"]
+    assert not any("how to run it" in c["intent"] for c in kids3 if c.get("tool") == "llm")
+
+
+def test_shape_children_build_intent_gets_a_project_write_back():
+    """'create a python app …' names no path, so the write-back never fired and
+    the sink's 'here is a complete app…' prose became the answer (live calculator
+    run). A build intent must instead plan the sink's code written into a project
+    file — and only at depth 0, so a nested sub-plan never overwrites the main
+    file with just one part of the app."""
+    from harness.prompts import resolve_params
+    a = object.__new__(Agent)
+    tools = {"web_search": {"required": ["query"]},
+             "write_file": {"required": ["path", "content"]}}
+    out = {"children": [
+        {"intent": "specify calculator functionalities", "tool": "web_search",
+         "args": {"query": "q"}, "deps": [], "success_predicate": "ok"},
+        {"intent": "integrate UI and calculator logic", "tool": "llm", "deps": [0],
+         "success_predicate": "covers"}]}
+    node = {"id": "root", "depth": 0,
+            "intent": "create a python app with a good UI for a calculator app"}
+    kids = a._shape_children(out, node, tools, resolve_params({}))["children"]
+    w = [c for c in kids if c.get("tool") == "write_file"]
+    assert len(w) == 1
+    assert w[0]["args"]["path"] == "calculator/main.py"
+    assert w[0]["args"]["content"] == {"$from": "root.2", "path": "text"}
+    nested = a._shape_children(out, dict(node, id="root.1", depth=1),
+                               tools, resolve_params({}))["children"]
+    assert not [c for c in nested if c.get("tool") == "write_file"]
+
+
+def test_build_match_and_project_slug_are_narrow():
+    from harness.agent.planning import _BUILD_RE, _project_slug
+
+    def hit(s):
+        return bool(_BUILD_RE.search(s))
+    assert _project_slug("create a python app with a good UI for a calculator app") == "calculator"
+    assert _project_slug("build a snake game") == "snake"
+    assert _project_slug("create a todo list app") == "todo-list"
+    assert _project_slug("implement a parser") == "app"      # noun-free fallback
+    assert hit("create a python app for a calculator")
+    assert not hit("fix the bugs in calculator.py")          # mutation, not build
+    assert not hit("write a summary report to data-lab/report.md")
+    assert not hit("rewrite the parser")                     # 'write' inside a word
+    assert not hit("design a UI for the calculator app")     # no build verb
+
+
 def test_shape_children_reads_a_named_input_file_whole():
     """A task naming a local input file needs a child that reads it whole: live
     T5 planned only 'grep X | awk' field guesses, the sink saw nothing but the
@@ -1479,6 +1557,50 @@ def test_approval_wait_times_out_after_deadline(monkeypatch):
     a.http = NeverDecide()
     out = a._wait("card-1")
     assert out["rc"] == -3 and "unanswered" in out["stderr"]
+
+
+def test_approval_wait_stops_on_stale_card(monkeypatch):
+    """core marks a card 'stale' when the node moved on (lease requeue, run
+    deleted). The agent must give up at once — it used to poll until
+    APPROVAL_TIMEOUT (30 min) and then burn a repair attempt."""
+    class StaleCard:
+        def get(self, _url):
+            class R:
+                def json(self):
+                    return {"status": "stale", "result": None}
+            return R()
+
+    monkeypatch.setattr("harness.agent.base.POLL", 0.0)
+    a = object.__new__(Agent)
+    a.http = StaleCard()
+    out = a._wait("card-1")
+    assert out["rc"] == -3 and "stale" in out["stderr"]
+
+
+def test_report_sends_per_node_token_deltas():
+    """Usage accounting: each report carries the tokens spent SINCE the previous
+    report (the node's share), alongside the llm_calls delta."""
+    class Llm:
+        calls = 5
+        tokens_in = 100
+        tokens_out = 40
+
+    class Http:
+        def post(self, url, json=None):
+            self.sent = json
+
+            class R:
+                status_code = 200
+            return R()
+
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    a.report("r1", {"id": "n1"}, "DONE", result={}, before=2)
+    assert a.http.sent["llm_calls"] == 3
+    assert (a.http.sent["tokens_in"], a.http.sent["tokens_out"]) == (100, 40)
+    a.llm.tokens_in, a.llm.tokens_out = 130, 50
+    a.report("r1", {"id": "n2"}, "DONE", result={}, before=5)
+    assert (a.http.sent["tokens_in"], a.http.sent["tokens_out"]) == (30, 10)
 
 
 def test_decompose_prompt_carries_past_run_lessons():
