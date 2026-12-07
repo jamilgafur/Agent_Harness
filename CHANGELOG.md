@@ -194,10 +194,90 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (JudgeMixin), `worker.py` (`Agent` = mixins composed + claim loop).
   `python -m harness.agent` and the old function-level imports are unchanged;
   loop tunables (POLL, APPROVAL_TIMEOUT, …) live in `harness.agent.base`.
+- **One skill-name rule** (`models.SKILL_NAME`): the `^[a-z][a-z0-9_]{0,40}$`
+  regex existed as three copies (`core.py`, `sandbox.py`, `evolve.py`); core,
+  `/create_skill` and `evolve.compose_skill` now share one definition.
+
+### Removed
+
+- **Dead static assets** (`static/js/{api,app,state,notifications}.js`,
+  `static/css/app.css`, ~2.4k lines): never loaded — the live UI is
+  `index.html`'s inline script and core serves only `/`. Zero references
+  anywhere in the repo, docs or CI.
 
 ### Fixed
 
 Each entry replays a measured live failure; the regression suite pins it.
+
+#### Dec 2026 audit pass
+
+- **A heartbeat now renews the claim lease** (`test_heartbeat_renews_the_claim_lease`).
+  `agent/base.py`'s loop promises the 5s heartbeat keeps a long claim alive,
+  but `/heartbeat` never touched `Node.claimed_at` — so any node working longer
+  than `claim_lease_seconds` (120s default) was stolen by the requeue sweep and
+  handed to a second agent mid-work. The beat now bumps `claimed_at`.
+- **A result from a deposed agent no longer lands on the new claim**
+  (`test_report_rejects_a_foreign_agents_result`). `/claim` stamps
+  `Node.claimed_by`; `/result` 409s when a different agent owns the RUNNING
+  node — the stale twin of the "stale report" check. The offline drivers
+  (`examples/audit_run.py`, `examples/benchmark_decomposition.py`) now claim
+  under the worker's `AGENT_ID` instead of a driver-side name that never
+  matched the report.
+- **The decompose repair loop POSTs every rebuilt plan**
+  (`test_decompose_loop_posts_every_plan_and_retries_with_full_brief`). The
+  loop posted at the top of an iteration and rebuilt at the bottom, so the
+  *last* rebuilt plan was silently discarded (off-by-one), and rebuilds dropped
+  `constraints`/`context`/`prompts`/`params` plus the ancestor ctx — repairs
+  ran blind on defaults.
+- **An unanswered DAG-approval card frees the node**
+  (`test_unanswered_patch_card_reports_failed_instead_of_wedging`). On
+  `rc=-3` (card timed out or went stale) the worker returned silently: the
+  node sat RUNNING under a pending card the lease sweep never requeues. It now
+  reports FAILED and re-enters the repair path.
+- **Run markers survive a restart** (`test_run_markers_survive_a_restart`).
+  `refined`/`retried`/`defer_retry` lived only on the run dict and died with
+  the core process; they now persist in a `runs.markers` column (same
+  ALTER-TABLE migration pattern). Two hardening fixes ride along: migrations
+  swallow only "duplicate column" errors (anything else re-raises — swallowing
+  it bricks `save_run`), and `load_runs` skips a corrupt row instead of
+  killing core boot (`test_corrupt_nodes_row_skipped_not_boot_bricking`).
+- **A huge file no longer OOMs the sandbox**
+  (`test_read_file_streams_with_a_memory_cap`). `read_file` loaded the whole
+  file with `read_text()` before clipping (a runaway `yes > big.txt` killed
+  the container); it now streams line-wise under a char budget with the same
+  `content/offset/lines/lines_total/next_offset` paging contract.
+- **`web_search` survives SearXNG without JSON**
+  (`test_web_search_falls_back_to_html_when_json_disabled`): `format=json`
+  answering 200 with HTML made `r.json()` raise through the httpx excepts and
+  500 the tool; it now falls back to the HTML scraper. **`/shell` clamps bad
+  timeouts** (`test_shell_clamps_bad_timeouts`): `min(req.timeout, 60)` let a
+  negative timeout reach `subprocess` (immediate kill).
+- **Deleted runs no longer 500 the claim tail**
+  (`test_push_state_tolerates_deleted_run`): `push_state` KeyError'd when a run
+  was deleted between claim and the state push — one agent's `/claim` died
+  after handing out the node.
+- **Decision strings are normalized and validated**
+  (`test_decision_normalized_and_validated`): a hand-built `{"decision":
+  "Approve"}` fell through the reject branch — the verb is now case/whitespace
+  normalized and anything but `approve`/`reject` 400s instead of silently
+  meaning reject. **Result counters reject negatives**
+  (`test_result_counters_reject_negatives`): `llm_calls=-5` used to decrement
+  the run's budget (`ge=0` now).
+- **A degenerate debate revision no longer destroys a good plan**
+  (`test_degenerate_revision_keeps_the_previous_candidate`). A revision like
+  `{"children": []}` is schema-valid and truthy, so `debate()` replaced a good
+  candidate with it and the sample was lost; revisions must now pass a shape
+  check before they replace anything.
+
+#### Live-UI races
+
+- **Run A's events no longer land in run B's log.** A slow
+  `/runs/{id}/events` fetch from a previously selected run answered into the
+  new run's log; `selRun`/`refreshRuns` carry stale-response tokens, and
+  overlapping refreshes cannot clobber a newer snapshot with an older one.
+- **The WS run-message fan-out is debounced.** Each node transition triggered
+  a full ~13-call serial refresh; bursts now coalesce into one refresh
+  (`refreshRunsSoon`, 250ms).
 
 #### UI, approvals & startup
 

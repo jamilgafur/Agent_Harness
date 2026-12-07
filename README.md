@@ -519,10 +519,10 @@ Core is a plain-JSON REST API (see `harness/models.py` for request bodies):
 | `GET /runs` · `GET /runs/{id}` · `DELETE /runs/{id}` | list / full state / delete |
 | `POST /claim` | atomic ready-node handout (Alg-2 routing, locality) |
 | `POST /runs/{id}/nodes/{nid}/decompose` | validated children (repair-loop friendly) |
-| `POST /runs/{id}/nodes/{nid}/result` | DONE / FAILED — settles parents, cascades |
+| `POST /runs/{id}/nodes/{nid}/result` | DONE / FAILED — settles parents, cascades (409 if another agent holds the claim) |
 | `POST /runs/{id}/nodes/{nid}/redirect` | agent handoff with reason |
 | `POST /runs/{id}/exec` · `GET /exec/{id}` | tool call (approval-gated) + status poll |
-| `GET /approvals` · `POST /approvals/{id}` | approve (edit-and-resubmit) / reject |
+| `GET /approvals` · `POST /approvals/{id}` | approve (edit-and-resubmit) / reject (decision validated) |
 | `POST /runs/{id}/patch` | graph ops (`add_node`, `add_edge`, `replace_tool`, `retry_node`) |
 | `GET /runs/{id}/events?after_id=` | persisted event log (capped) |
 | `GET /runs/{id}/knowledge` · `…/snapshot` | knowledge tree · save-as-template |
@@ -540,8 +540,8 @@ docker compose up -d --scale agent=3    # N workers, N leaves running at once
 
 Claims are atomic (an agent never re-claims a node it redirected); each worker
 registers as `agent-<hostname>`; `max_agents` is the concurrency gate,
-`GET /autosize` suggests a number from measured LLM latency. Long LLM calls
-keep their claim alive via the 5s heartbeat.
+`GET /autosize` suggests a number from measured LLM latency. Long LLM calls keep their claim alive via the 5s heartbeat — each beat renews
+the claim lease.
 
 ## Security
 
