@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Compose-local Ollama** (`compose.yaml`): an `ollama` service on the default
+  network makes the default `OLLAMA_URL` (`http://ollama:11434`) real — the
+  harness runs with no external LLM dependency. Models persist in the
+  `ollama_models` volume; machines pointing elsewhere keep their `.env`
+  override.
+
 - **Context compression (`compress.py`)** — inspired by headroom: tool output
   is squashed before it enters any LLM prompt (judge, synthesis material,
   decomposition brief). Logs reduce to severity-relevant lines with

@@ -102,9 +102,21 @@ services:
       PASSWORD: ${CODE_SERVER_PASSWORD:?set CODE_SERVER_PASSWORD in .env}
     networks: [default, home-server-net]   # home-server-net reaches the shared ollama
 
+  # local model server — OLLAMA_URL's default (http://ollama:11434) resolves here,
+  # so the harness works with no external LLM dependency. Models persist in the
+  # ollama_models volume (llama3.1:8b, qwen2.5:3b, qwen3, nomic-embed-text).
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    networks: [default]
+
 volumes:
   data:
   workspace:
+  ollama_models:
+    name: ollama_models   # reuse the existing volume (already holds the models)
 
 networks:
   home-server-net:
