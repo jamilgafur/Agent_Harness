@@ -80,3 +80,31 @@ def test_concurrent_access_is_serialized(tmp_path):
     [t.join() for t in ts]
     assert not errs, f"concurrent store access raised: {errs[:3]}"
     assert len(st.approvals()) == 121
+
+
+def test_run_markers_survive_a_restart(tmp_path):
+    """refined/retried/defer_retry ride the snapshot — they used to live only on
+    the run dict and died with the core process (core.refine_writer)."""
+    db = tmp_path / "t.db"
+    run = _run()
+    run["refined"] = ["root.1"]
+    run["retried"] = ["root.2"]
+    run["defer_retry"] = {"root.1": ["root.3"]}
+    Store(db).save_run(run)
+    loaded = Store(db).load_runs()
+    assert loaded["r1"]["refined"] == ["root.1"]
+    assert loaded["r1"]["retried"] == ["root.2"]
+    assert loaded["r1"]["defer_retry"] == {"root.1": ["root.3"]}
+
+
+def test_corrupt_nodes_row_skipped_not_boot_bricking(tmp_path):
+    """One damaged snapshot used to raise out of load_runs and kill core boot."""
+    db = tmp_path / "t.db"
+    st = Store(db)
+    st.save_run(_run())
+    st.save_run(_run("r2"))
+    sqlite3.connect(db).execute(
+        "UPDATE runs SET nodes=? WHERE id='r2'",
+        (b"\xff\xfe not a snapshot",)).connection.commit()
+    loaded = Store(db).load_runs()
+    assert set(loaded) == {"r1"}          # r2 skipped, everything else boots

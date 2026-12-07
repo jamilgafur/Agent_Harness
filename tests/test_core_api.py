@@ -1539,3 +1539,36 @@ def test_finished_run_teaches_the_next_plan(client):
     c3 = client.post("/claim", json={"agent_id": "t3"}).json()
     assert c3["context"]["lessons"] == ""
     assert c3["context"]["tool_stats"] == ""
+
+
+def test_push_state_tolerates_deleted_run(client):
+    """The claim tail pushes state outside the lock; a run deleted in between
+    used to KeyError -> /claim 500s for the agent."""
+    import asyncio
+    asyncio.run(core.book.push_state("deleted-run-id"))   # must not raise
+
+
+def test_decision_normalized_and_validated(client, monkeypatch):
+    run_id = mk_template_run(client)
+    client.post("/claim", json={"agent_id": "t"})
+    ex = client.post(f"/runs/{run_id}/exec", json={
+        "node_id": "w", "tool": "write_file",
+        "args": {"path": "a.txt", "content": "hi"}}).json()
+    bad = client.post(f"/approvals/{ex['exec_id']}", json={"decision": "banana"})
+    assert bad.status_code == 400            # unknown verbs must not mean reject
+    assert client.get("/approvals?status=pending").json()   # card still pending
+
+    async def fake_exec(tool, args):
+        return {"bytes": len(args.get("content", ""))}
+    monkeypatch.setattr(core, "_exec_tool", fake_exec)
+    ok = client.post(f"/approvals/{ex['exec_id']}", json={"decision": "Approve"})
+    assert ok.status_code == 200 and ok.json()["status"] == "done"
+
+
+def test_result_counters_reject_negatives(client):
+    """A buggy agent reporting llm_calls=-5 used to decrement the run's budget."""
+    run_id = mk_template_run(client)
+    client.post("/claim", json={"agent_id": "t"})
+    r = client.post(f"/runs/{run_id}/nodes/w/result",
+                    json={"state": "DONE", "llm_calls": -5})
+    assert r.status_code == 422

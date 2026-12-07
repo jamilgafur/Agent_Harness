@@ -171,6 +171,29 @@ def test_decompose_debate_round_revises_raw_plans_before_shaping():
     assert "rivals" in revision_sys                         # debate persona appended
 
 
+def test_degenerate_revision_keeps_the_previous_candidate():
+    """{"children": []} is schema-valid and truthy — without the shape check it
+    replaced a good plan and the whole sample was lost."""
+    p1, p2 = {"children": [{"intent": "a"}]}, {"children": [{"intent": "b"}]}
+    llm = ScriptLlm(chat_json=[{"children": []}, {"children": []}])
+    ens = Ensemble(llm, "SYS")
+    keep = lambda r: bool(r.get("children"))                # noqa: E731 — test predicate
+    out = ens.debate("ASK", [p1, p2], 1, {"type": "object"}, keep=keep)
+    assert out == [p1, p2]                                  # both originals survived
+
+
+def test_decompose_debate_with_empty_revisions_keeps_good_plans():
+    llm = ScriptLlm(chat_json=[_plan("A"), _plan("B"), {"children": []},
+                               {"children": []}, {"choice": 0}])
+    a = Agent.__new__(Agent)
+    a.llm = llm
+    out = a.decompose({"id": "root.1", "intent": "t", "depth": 1, "hint": ""}, {},
+                      {"web_search": {"required": ["query", "max_results"]}}, 17,
+                      [], None, None, {"samples": 2, "debate_rounds": 1})
+    assert out is not None                                  # used to lose both plans
+    assert out["children"][0]["args"]["query"] == "q A"
+
+
 def test_decompose_all_ensemble_samples_dead_returns_none():
     llm = ScriptLlm(chat_json=[None, None])
     a = Agent.__new__(Agent)

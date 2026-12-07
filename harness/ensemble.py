@@ -18,6 +18,7 @@ samples=1 and debate_rounds=0 every path is call-for-call identical to the
 pre-ensemble code.
 """
 import json
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .prompts import resolve_prompt
@@ -75,8 +76,12 @@ class Ensemble:
 
     # ---------- 2. debate ----------
     def debate(self, ask: str, candidates: list[Any], rounds: int,
-               schema: dict[str, Any] | None = None) -> list[Any]:
-        """R rounds of rival-aware revision; failed revision keeps the old answer."""
+               schema: dict[str, Any] | None = None,
+               keep: Callable[[Any], bool] | None = None) -> list[Any]:
+        """R rounds of rival-aware revision; failed revision keeps the old answer.
+        `keep` (optional): a revision must PASS it to replace the candidate — a
+        degenerate-but-parseable reply ({"children": []}) is truthy and would
+        otherwise destroy a good answer."""
         current = list(candidates)
         sys_p = self.system + "\n" + resolve_prompt("debate", self.prompts)
         for _ in range(rounds):
@@ -92,7 +97,8 @@ class Ensemble:
                                              schema=schema) if schema is not None \
                     else self.llm.chat(sys_p, prompt, json_mode=False,
                                        model=self.model, temperature=self.temperature).strip()
-                nxt.append(revised if revised else mine)
+                nxt.append(revised if revised and (keep is None or keep(revised))
+                           else mine)
             current = nxt
         return current
 

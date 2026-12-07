@@ -560,15 +560,24 @@ function ws(){
     if(m.type==='approval'){ attention(); const r=ALL[m.approval.run_id];
       if(r){ r.pending=r.pending||new Set();
         m.approval.status==='pending'?r.pending.add(m.approval.node_id):r.pending.delete(m.approval.node_id); draw(); } }
-    if(m.type==='run'){ refreshRuns(); }
+    if(m.type==='run'){ refreshRunsSoon(); }
     if(m.type==='policy'){ POLICY=m.policy||{}; }
-    if(m.type==='run_deleted'){ delete ALL[m.run_id]; if(RUN===m.run_id){RUN=null;clearDetail();} refreshRuns(); }
+    if(m.type==='run_deleted'){ delete ALL[m.run_id]; if(RUN===m.run_id){RUN=null;clearDetail();} refreshRunsSoon(); }
   };
   s.onclose=()=>{ $('health').textContent='⚠ disconnected — reconnecting…';
                   setTimeout(ws,3000); };
 }
+let REFRESH_TOK=0;   // stale-response guard: an overlapping refresh must not
+                     // clobber the newest snapshot with an older one
+let REFRESH_TIMER=null;
+function refreshRunsSoon(){        // WS run messages arrive per node transition —
+  clearTimeout(REFRESH_TIMER);     // coalesce bursts into ONE refresh (~13 calls each)
+  REFRESH_TIMER=setTimeout(refreshRuns,250);
+}
 async function refreshRuns(){
+  const tok=++REFRESH_TOK;
   const runs=await api('GET','/runs');
+  if(tok!==REFRESH_TOK)return;
   RUNTOTAL=runs.length; $('runcount').textContent=`(${runs.length})`;
   const ids=new Set(runs.map(r=>r.id));
   await Promise.all(runs.slice(0,12).map(async r=>{
@@ -580,12 +589,17 @@ async function refreshRuns(){
                  pending:new Set(s.pending||[])};
     }catch(e){}   // one unreadable run must not stall the whole refresh
   }));
+  if(tok!==REFRESH_TOK)return;
   for(const id of Object.keys(ALL)) if(!ids.has(id)) delete ALL[id];
   if(!RUN&&runs[0]) RUN=runs[0].id;
   if(RUN&&!ALL[RUN]) RUN=runs[0]?runs[0].id:null;
   drawTabs(); planBar();
-  if(RUN){ $('log').innerHTML=''; (await api('GET',`/runs/${RUN}/events`)).forEach(logLine); draw(); if(UI.autoFit)fit(); }
+  if(RUN){ const rid=RUN; $('log').innerHTML='';
+    const evs=await api('GET',`/runs/${rid}/events`);
+    if(tok!==REFRESH_TOK||rid!==RUN)return;   // stale: run switched or newer refresh won
+    evs.forEach(logLine); draw(); if(UI.autoFit)fit(); }
   const m=await api('GET','/metrics');
+  if(tok!==REFRESH_TOK)return;
   const t=m.total;
   const tok=Object.values(m.runs||{}).reduce((a,r)=>a+(r.tokens||0),0);
   METRICS_TXT=t.tsr_pct===null?'no finished runs yet'
@@ -730,11 +744,14 @@ async function editArgs(rid,nid){
     await api('PATCH',`/runs/${rid}/nodes/${nid}`,{args:a});
     closeModal(); clickNode(nid); };
 }
+let SEL_TOK=0;   // stale-response guard: one run's fetches must never land in another
 async function selRun(rid){
+  const tok=++SEL_TOK;
   if(rid===RUN)return;
   if(!ALL[rid]){   // older run beyond the cached dozen (e.g. from the runs manager): pull it in
     try{
       const s=await api('GET',`/runs/${rid}`);
+      if(tok!==SEL_TOK)return;               // a later click won the race
       ALL[rid]={intent:s.intent,created:(RUNS_CACHE.find(x=>x.id===rid)||{}).created||0,
                 nodes:s.nodes,stats:s.stats,active:s.active,
                 phase:s.phase,constraints:s.constraints||[],plan_ready:s.plan_ready,
@@ -743,7 +760,9 @@ async function selRun(rid){
     }catch(e){ return toast('could not open that run','error'); }
   }
   RUN=rid; PLANBAR_KEY=''; $('log').innerHTML=''; clearDetail();
-  (await api('GET',`/runs/${rid}/events`)).forEach(logLine);
+  const evs=await api('GET',`/runs/${rid}/events`);
+  if(tok!==SEL_TOK)return;                   // stale: another run was opened meanwhile
+  evs.forEach(logLine);
   drawTabs(); planBar(); draw(); if(UI.autoFit)fit();
 }
 async function delRun(rid){

@@ -15,9 +15,7 @@ core wires these in (decompose/exec gaps, report, claim)."""
 import re
 from typing import Any
 
-from .models import SkillIn
-
-SKILL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")   # same shape the sandbox files
+from .models import SKILL_NAME, SkillIn
 
 
 class ComposeError(ValueError):

@@ -101,27 +101,37 @@ class Agent(PlannerMixin, WriterMixin, JudgeMixin, BaseAgent):
                 sub = self.decompose(node, ctx, claim["tools"], claim["max_depth"],
                                      claim.get("constraints"), claim.get("context"),
                                      pro, pa)
-                errs: Any = "LLM returned nothing usable" if sub is None else None
-                last = errs or ""          # most recent FAILURE reason, for the hint
-                for _ in range(POLICY["max_repairs"]):
-                    if errs is None:
+                last = ""                  # most recent FAILURE reason, for the hint
+                # every rebuilt plan gets POSTed (the old loop dropped the last one):
+                # the initial plan plus max_repairs repairs
+                for attempt in range(POLICY["max_repairs"] + 1):
+                    if sub is None:
+                        errs = last = "LLM returned nothing usable"
+                    else:
                         r = self.http.post(f"/runs/{run_id}/nodes/{node['id']}/decompose",
                                            json=sub)
                         if r.status_code == 200:
                             if r.json().get("status") == "pending_approval":
                                 self._set("waiting-approval", run_id, node["id"])
                                 out = self._wait(r.json()["exec_id"])
-                                if out.get("rc") == -2:   # user rejected patch: re-decompose with core's hint
-                                    return
+                                if out.get("rc") == -3:
+                                    # unanswered/stale patch card: report instead of
+                                    # silently wedging under a pending card the lease
+                                    # sweep never requeues (on a rejected card core
+                                    # already moved the node -> that report 409s quietly)
+                                    self.report(run_id, node, "FAILED",
+                                                hint="decomposition approval: "
+                                                     + out.get("stderr", "unanswered"),
+                                                before=calls_before)
                             return
                         errs = last = r.json().get("detail", r.text)
-                    sub = self.decompose(
-                        {**node, "hint": f"previous decomposition rejected: {errs}"},
-                        inputs, claim["tools"], claim["max_depth"])
-                    if sub:
-                        errs = None        # ready to POST again; keep `last` for the hint
-                    else:
-                        errs = last = "LLM returned nothing usable"
+                    if attempt < POLICY["max_repairs"]:
+                        # retry WITH the full brief — constraints/lessons/params were
+                        # dropped here before, so repairs ran blind on defaults
+                        sub = self.decompose(
+                            {**node, "hint": f"previous decomposition rejected: {errs}"},
+                            ctx, claim["tools"], claim["max_depth"],
+                            claim.get("constraints"), claim.get("context"), pro, pa)
                 self.report(run_id, node, "FAILED",
                             hint=f"cannot decompose: {last}", before=calls_before)
         except Exception as e:  # network blip, LLM down, ...

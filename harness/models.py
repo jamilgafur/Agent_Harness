@@ -1,10 +1,15 @@
 """Shared data models: paper sections III-B (message schema) and IV-A (task DAG)."""
+import re
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 DEFAULT_MAX_DEPTH = 17  # user requirement: decomposition depth cap
+
+SKILL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")  # one shape for skill/tool
+# names, shared by core.py (POST /skills), sandbox.py (/create_skill) and
+# evolve.py (compose_skill)
 
 # Code-level defaults. harness.toml (volume-mounted into every container) OVERRIDES
 # these at runtime; env (HARNESS_CONFIG / per-key vars) wins over both. These values
@@ -59,6 +64,7 @@ class Node(BaseModel):
     hint: str = ""
     parent: str = ""           # set when created by decomposition; parent waits on children
     claimed_at: float = 0.0    # heartbeat of the last claim; stale RUNNING nodes are requeued
+    claimed_by: str = ""       # agent holding the claim; a report from anyone else 409s
     routed_past: list[str] = []  # agents that redirected this node (paper Alg-2: visited set)
     # loop nodes only: condition is judged each iteration, body is child ids
     condition: str = ""
@@ -99,9 +105,9 @@ class ResultIn(BaseModel):
     state: str               # DONE | FAILED
     result: Any | None = None
     hint: str = ""
-    llm_calls: int = 0
-    tokens_in: int = 0       # measured usage since the node's last report
-    tokens_out: int = 0
+    llm_calls: int = Field(0, ge=0)   # a buggy agent must not decrement the run budget
+    tokens_in: int = Field(0, ge=0)   # measured usage since the node's last report
+    tokens_out: int = Field(0, ge=0)
     agent_id: str = ""
 
 

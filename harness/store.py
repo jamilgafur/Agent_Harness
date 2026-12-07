@@ -67,27 +67,23 @@ class Store:
             "CREATE TABLE IF NOT EXISTS tool_stats (tool TEXT PRIMARY KEY,"
             "  ok INTEGER DEFAULT 0, bad INTEGER DEFAULT 0, hint TEXT DEFAULT '');"
         )
-        try:  # migration for DBs created before approval kinds existed
-            self.db.execute("ALTER TABLE approvals ADD COLUMN kind TEXT DEFAULT 'exec'")
-        except sqlite3.OperationalError:
-            pass
-        try:  # migration for DBs created before the staleness epoch existed
-            self.db.execute("ALTER TABLE approvals ADD COLUMN attempts INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
-        for col, ddl in (("phase", "ALTER TABLE runs ADD COLUMN phase TEXT DEFAULT 'executing'"),
-                         ("constraints", "ALTER TABLE runs ADD COLUMN constraints TEXT DEFAULT '[]'"),
-                         ("prompts", "ALTER TABLE runs ADD COLUMN prompts TEXT DEFAULT '{}'"),
-                         ("params", "ALTER TABLE runs ADD COLUMN params TEXT DEFAULT '{}'")):
-            try:  # migration for DBs created before the plan-checkpoint fields
+        for ddl in ("ALTER TABLE approvals ADD COLUMN kind TEXT DEFAULT 'exec'",
+                    "ALTER TABLE approvals ADD COLUMN attempts INTEGER DEFAULT 0",
+                    "ALTER TABLE runs ADD COLUMN phase TEXT DEFAULT 'executing'",
+                    "ALTER TABLE runs ADD COLUMN constraints TEXT DEFAULT '[]'",
+                    "ALTER TABLE runs ADD COLUMN prompts TEXT DEFAULT '{}'",
+                    "ALTER TABLE runs ADD COLUMN params TEXT DEFAULT '{}'",
+                    "ALTER TABLE runs ADD COLUMN markers TEXT DEFAULT '{}'"):
+            try:  # migrations for DBs created before these columns existed
                 self.db.execute(ddl)
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):
+                    raise   # anything else is real: swallowing it bricks save_run
         self.db.commit()
 
     @_locked
     def save_run(self, run: dict[str, Any]) -> None:
-        self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?)",
+        self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (run["id"], run["created"], run["intent"],
                          zlib.compress(json.dumps(
                              {k: v.model_dump() for k, v in run["nodes"].items()}).encode()),
@@ -95,20 +91,29 @@ class Store:
                          run.get("phase", "executing"),
                          json.dumps(run.get("constraints", [])),
                          json.dumps(run.get("prompts", {})),
-                         json.dumps(run.get("params", {}))))
+                         json.dumps(run.get("params", {})),
+                         json.dumps({k: run[k] for k in
+                                     ("refined", "retried", "defer_retry") if k in run})))
         self.db.commit()
 
     @_locked
     def load_runs(self) -> dict[str, dict[str, Any]]:
         out = {}
-        for rid, created, intent, nodes, stats, phase, cons, prompts, params \
+        for rid, created, intent, nodes, stats, phase, cons, prompts, params, markers \
                 in self.db.execute("SELECT * FROM runs"):
-            out[rid] = {"id": rid, "created": created, "intent": intent,
-                        "phase": phase or "executing", "constraints": json.loads(cons or "[]"),
-                        "prompts": json.loads(prompts or "{}"),
-                        "params": json.loads(params or "{}"),
-                        "nodes": {k: Node(**v) for k, v in _nodes_blob(nodes).items()},
-                        "stats": json.loads(stats)}
+            try:
+                run = {"id": rid, "created": created, "intent": intent,
+                       "phase": phase or "executing",
+                       "constraints": json.loads(cons or "[]"),
+                       "prompts": json.loads(prompts or "{}"),
+                       "params": json.loads(params or "{}"),
+                       "nodes": {k: Node(**v) for k, v in _nodes_blob(nodes).items()},
+                       "stats": json.loads(stats)}
+                run.update(json.loads(markers or "{}"))  # refined/retried/defer_retry
+            except Exception as e:  # one corrupt row must not brick core boot
+                print(f"[store] skipping corrupt run snapshot {rid}: {type(e).__name__}")
+                continue
+            out[rid] = run
         return out
 
     @_locked

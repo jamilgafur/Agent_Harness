@@ -233,3 +233,48 @@ def test_read_file_pages_lines_and_clamps(tmp_path, monkeypatch):
     assert r["lines_total"] == 100
     past = sb.read_file(sb.ReadReq(path="big.txt", offset=500, limit=2))
     assert past["content"] == "" and past["lines"] == 0 and "next_offset" not in past
+
+
+def test_read_file_streams_with_a_memory_cap(tmp_path, monkeypatch):
+    """A multi-MB file must not be loaded whole (the old read_text OOMed the
+    sandbox on `yes > big.txt`); the overflow pages via offset."""
+    monkeypatch.setattr(sb, "WORKSPACE", tmp_path)
+    (tmp_path / "huge.txt").write_text("".join("x" * 99 + "\n" for _ in range(30000)))
+    r = sb.read_file(sb.ReadReq(path="huge.txt"))
+    assert r["lines"] < 30000               # capped at READ_CAP chars
+    assert r["lines_total"] == 30000
+    assert "next_offset" in r               # the rest stays reachable by paging
+    page = sb.read_file(sb.ReadReq(path="huge.txt", offset=r["next_offset"], limit=5))
+    assert page["lines"] == 5
+
+
+def test_web_search_falls_back_to_html_when_json_disabled(monkeypatch):
+    """SearXNG with format=json disabled answers 200 with HTML — that used to
+    500 (the JSONDecodeError escaped the httpx excepts)."""
+    class HtmlResp:
+        status_code = 200
+        text = SEARX_HTML
+        headers = {"content-type": "text/html"}
+
+        def json(self):
+            raise ValueError("not json")
+
+        def raise_for_status(self):
+            pass
+
+    class FakeClient:
+        def get(self, url, params=None, headers=None, timeout=None,
+                follow_redirects=False):
+            return HtmlResp()
+
+    monkeypatch.setattr(sb, "_WEB", FakeClient())
+    from fastapi.testclient import TestClient
+    out = TestClient(sb.app).post("/web_search", json={"query": "x"}).json()
+    assert [h["url"] for h in out["results"]] == ["https://a.test/one",
+                                                  "https://b.test/two"]
+
+
+def test_shell_clamps_bad_timeouts(tmp_path, monkeypatch):
+    monkeypatch.setattr(sb, "WORKSPACE", tmp_path)
+    r = sb.shell(sb.ShellReq(cmd="echo hi", timeout=-5))
+    assert r["rc"] == 0 and r["stdout"] == "hi\n"

@@ -1627,3 +1627,107 @@ def test_decompose_prompt_carries_past_run_lessons():
     assert "web_search okx4" in captured["prompt"]
     assert "Tool track record from past runs" in captured["prompt"]
     assert "web_search: 4 ok / 1 failed" in captured["prompt"]
+
+
+# ---------- the decompose validate-and-resubmit loop (worker.handle) ----------
+def test_decompose_loop_posts_every_plan_and_retries_with_full_brief(monkeypatch):
+    """The old loop POSTed at the top of an iteration and rebuilt at the bottom,
+    so the LAST rebuilt plan was never sent; and rebuilds dropped constraints/
+    context/prompts/params plus the ancestor ctx."""
+    from harness.agent import base as base_mod
+
+    class R400:
+        status_code = 400
+        text = "nope"
+
+        def json(self):
+            return {"detail": ["nope"]}
+
+    class Http:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, path, json=None):
+            self.posts.append((path, json))
+            return R400()
+
+    class Llm:
+        calls = 0
+
+    monkeypatch.setitem(base_mod.POLICY, "max_repairs", 2)
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    seen = []
+
+    def fake_decompose(node, inputs, tools, max_depth, constraints=None,
+                       context=None, prompts=None, params=None):
+        seen.append({"hint": node.get("hint", ""), "inputs": inputs,
+                     "constraints": constraints, "context": context,
+                     "prompts": prompts, "params": params})
+        return {"children": [{"intent": f"child {len(seen)}"}]}
+
+    a.decompose = fake_decompose
+    a._ensure_guide = lambda *args, **kw: None
+    a._upstream = lambda rid, node: {"root.1": {"text": "ancestor"}}
+    reports = []
+    a.report = lambda *args, **kw: reports.append((args, kw))
+    a.handle({"run_id": "r",
+              "node": {"id": "root", "intent": "task", "tool": None, "attempts": 1},
+              "inputs": {"root.0": {"text": "dep"}},
+              "tools": {"web_search": {"required": []}}, "max_depth": 17,
+              "constraints": ["use metric X"], "context": {"known": [{"id": "root.1"}]},
+              "prompts": {"decompose": "P"}, "params": {"samples": 3}})
+    assert len(a.http.posts) == 3            # initial + 2 repairs, ALL POSTed
+    assert len(seen) == 3
+    for s in seen[1:]:
+        assert "previous decomposition rejected" in s["hint"]
+        assert s["constraints"] == ["use metric X"]            # full brief kept
+        assert s["context"] == {"known": [{"id": "root.1"}]}
+        assert s["prompts"] == {"decompose": "P"}
+        assert s["params"]["samples"] == 3               # resolved params carried
+        assert s["inputs"] == {"root.0": {"text": "dep"},
+                               "root.1": {"text": "ancestor"}}  # ancestor ctx kept
+    assert reports and reports[0][0][2] == "FAILED"
+    assert "cannot decompose" in reports[0][1]["hint"]
+
+
+def test_unanswered_patch_card_reports_failed_instead_of_wedging(monkeypatch):
+    """rc=-3 on a DAG-approval card used to return silently: the node sat RUNNING
+    under a pending card the lease sweep never requeues."""
+    from harness.agent import base as base_mod
+
+    class R200:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True, "status": "pending_approval", "exec_id": "ap1"}
+
+    class ExecPending:
+        def json(self):
+            return {"status": "pending", "result": None}
+
+    class Http:
+        def post(self, path, json=None):
+            return R200()
+
+        def get(self, path):
+            return ExecPending()
+
+    class Llm:
+        calls = 0
+
+    monkeypatch.setattr(base_mod, "APPROVAL_TIMEOUT", 0)
+    monkeypatch.setattr(base_mod, "POLL", 0.01)
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    a.decompose = lambda *args, **kw: {"children": [{"intent": "c"}]}
+    a._ensure_guide = lambda *args, **kw: None
+    a._upstream = lambda rid, node: {}
+    reports = []
+    a.report = lambda *args, **kw: reports.append((args, kw))
+    a.handle({"run_id": "r", "node": {"id": "root", "intent": "t", "tool": None,
+                                      "attempts": 1}, "inputs": {}, "tools": {},
+             "max_depth": 17, "constraints": [], "context": {},
+             "prompts": {}, "params": {}})
+    assert reports and reports[0][0][2] == "FAILED"   # node freed to re-enter repair
+    assert "approval" in reports[0][1]["hint"]

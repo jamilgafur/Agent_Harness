@@ -22,6 +22,8 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from .models import SKILL_NAME
+
 WORKSPACE = Path(os.environ.get("WORKSPACE", "/workspace")).resolve()
 SEARX_URL = os.environ.get("SEARX_URL", "http://host.docker.internal:8095")
 TOOLS_DIR = WORKSPACE / "tools"
@@ -150,24 +152,42 @@ def _run_shell(cmd: str, timeout: int) -> dict:
 @app.post("/shell")
 def shell(req: ShellReq) -> dict:
     try:
-        return _run_shell(req.cmd, min(req.timeout, 60))
+        return _run_shell(req.cmd, max(1, min(req.timeout, 60)))
     except Exception as e:
         return {"rc": -1, "stdout": "", "stderr": f"shell failed: {type(e).__name__}: {e}"[:300]}
 
 
+READ_CAP = 2_000_000   # chars held for one read_file reply; the reply clips far below
+
+
 @app.post("/read_file")
 def read_file(req: ReadReq) -> dict:
-    """Whole file by default; offset/limit pages big files line-wise (the way
-    to read the rest of a spill file or a large source file)."""
+    """Streamed line-wise: offset/limit pages big files (the way to read the rest
+    of a spill file or a large source file). Never loads the whole file — a
+    runaway `yes > big.txt` used to OOM the sandbox before _clip ever ran.
+    shortcut: one giant single-line file still loads per line (file iteration is
+    line-bound); upgrade to chunked reads if that ever shows up."""
     p = _confined(req.path)
     if not p.is_file():
         raise HTTPException(404, f"not a file: {req.path!r}")
-    lines = p.read_text(errors="replace").splitlines()
-    start = min(max(req.offset - 1, 0), len(lines)) if req.offset else 0
-    chunk = lines[start:start + req.limit] if req.limit > 0 else lines[start:]
+    start = max(req.offset - 1, 0) if req.offset else 0
+    chunk: list[str] = []
+    total = taken = chars = 0
+    with p.open(errors="replace") as f:
+        for i, line in enumerate(f):
+            total = i + 1
+            if i < start:
+                continue
+            room = READ_CAP - chars
+            if room <= 0 or (req.limit > 0 and taken >= req.limit):
+                continue                     # keep counting for lines_total
+            piece = line[:room]
+            chars += len(piece)
+            chunk.append(piece.rstrip("\r\n"))
+            taken += 1
     res = {"content": _clip("\n".join(chunk)), "offset": start + 1,
-           "lines": len(chunk), "lines_total": len(lines)}
-    if start + len(chunk) < len(lines):
+           "lines": len(chunk), "lines_total": total}
+    if start + len(chunk) < total:
         res["next_offset"] = start + len(chunk) + 1
     return res
 
@@ -240,11 +260,17 @@ def web_search(req: SearchReq) -> dict:
     try:
         c = _WEB
         r = c.get(f"{SEARX_URL}/search", params={"q": req.query, "format": "json"})
+        results = None
         if r.status_code == 200:  # instance has JSON enabled
-            results = [{"title": x.get("title", ""), "url": x.get("url", ""),
-                        "snippet": x.get("content", "")}
-                       for x in r.json().get("results", [])[:limit]]
-        else:
+            try:
+                data = r.json()
+                if isinstance(data, dict):
+                    results = [{"title": x.get("title", ""), "url": x.get("url", ""),
+                                "snippet": x.get("content", "")}
+                               for x in data.get("results", [])[:limit]]
+            except ValueError:
+                results = None   # 200 but HTML (JSON format disabled): fall back
+        if results is None:
             r = c.get(f"{SEARX_URL}/search", params={"q": req.query})
             r.raise_for_status()
             results = _parse_searx_html(r.text, limit)
@@ -410,7 +436,6 @@ class CreateSkillReq(BaseModel):
     cmd: str                          # shell template; {arg} placeholders
 
 
-_SKILL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 _SKILL_TEMPLATE = '''"""Skill {name!r}: {desc!r} (created via POST /create_skill)."""
 import shlex
 import subprocess
@@ -429,7 +454,7 @@ def run(**kwargs):
 def create_skill(req: CreateSkillReq) -> dict:
     """The AI (or the UI) registers a NEW tool at runtime: validate the spec,
     write /workspace/tools/{name}.py — discovery picks it up on next sync."""
-    if not _SKILL_NAME.match(req.name):
+    if not SKILL_NAME.match(req.name):
         raise HTTPException(400, f"bad skill name {req.name!r} (lowercase, digits, _)")
     for bad_placeholder in set(re.findall(r"\{(\w+)\}", req.cmd)) - set(req.required):
         raise HTTPException(400, f"placeholder {{{bad_placeholder}}} is not a required arg")

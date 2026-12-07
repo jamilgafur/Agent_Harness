@@ -252,3 +252,31 @@ def test_two_decisions_on_one_card_run_the_tool_once(tmp_path, monkeypatch):
     res = asyncio.run(race())
     assert len(executed) == 1                                  # tool ran exactly once
     assert sum(1 for r in res if isinstance(r, Exception)) == 1  # the loser got 409
+
+
+def test_heartbeat_renews_the_claim_lease(client):
+    """Work longer than claim_lease_seconds must keep its node: the heartbeat is
+    the lease renewal (agent/base.py's loop promises exactly this)."""
+    run_id = abstract_run(client)
+    client.post("/claim", json={"agent_id": "a1"})
+    node = core.RUNS[run_id]["nodes"]["root"]
+    node.claimed_at = time.time() - 999
+    r = client.post("/heartbeat", json={"agent_id": "a1", "run_id": run_id,
+                                        "node_id": "root", "phase": "decomposing"})
+    assert r.status_code == 200
+    assert node.claimed_at > time.time() - 60          # lease renewed
+    assert client.post("/claim", json={"agent_id": "a2"}).json()["node"] is None
+    assert node.state == NodeState.RUNNING             # not stolen
+
+
+def test_report_rejects_a_foreign_agents_result(client):
+    """A late result from a deposed agent must not land on the new claim."""
+    run_id = abstract_run(client)
+    client.post("/claim", json={"agent_id": "a1"})
+    foreign = client.post(f"/runs/{run_id}/nodes/root/result",
+                          json={"state": "DONE", "result": {"text": "x"},
+                                "agent_id": "a2"})
+    assert foreign.status_code == 409 and "claimed by a1" in foreign.json()["detail"]
+    own = client.post(f"/runs/{run_id}/nodes/root/result",
+                      json={"state": "DONE", "result": {"text": "x"}, "agent_id": "a1"})
+    assert own.status_code == 200

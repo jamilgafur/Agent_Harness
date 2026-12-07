@@ -705,7 +705,9 @@ class PlannerMixin:
         raws = ens.sample(prompt, pa["samples"], CHILDREN_SCHEMA)
         if not raws:
             return None
-        raws = ens.debate(prompt, raws, pa["debate_rounds"], CHILDREN_SCHEMA)
+        raws = ens.debate(prompt, raws, pa["debate_rounds"], CHILDREN_SCHEMA,
+                          keep=lambda r: self._shape_children(r, node, tools, pa, known)
+                          is not None)
         plans = [p for p in (self._shape_children(r, node, tools, pa, known)
                              for r in raws) if p]
         if not plans:

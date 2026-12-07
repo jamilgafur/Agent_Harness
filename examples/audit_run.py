@@ -245,7 +245,7 @@ def run_audit(interactive: bool = False, live: bool = False) -> dict:
     went = False
     idle = 0
     for _ in range(20000):
-        claim = _req(tc.post, "/claim", json={"agent_id": "auditor"}).json()
+        claim = _req(tc.post, "/claim", json={"agent_id": agent_base.AGENT_ID}).json()
         if claim.get("node"):
             t = threading.Thread(target=agent.handle, args=(claim,), daemon=True)
             t.start()

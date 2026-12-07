@@ -44,6 +44,7 @@ from .graph import (
 )
 from .models import (
     DEFAULT_MAX_DEPTH,
+    SKILL_NAME,
     AddedNode,
     ChildIn,
     ClaimIn,
@@ -398,7 +399,9 @@ class RunBook:
         """Broadcast the run's canvas snapshot (fog nodes, stats, phase, warnings,
         pending approvals) to every UI socket. `pend` = known pending-approval
         node ids (the claim sweep passes its set — one query per sweep)."""
-        run = self.runs[run_id]
+        run = self.runs.get(run_id)
+        if run is None:
+            return   # run deleted mid-flight (claim tail, ws fan-out) — not an error
         await bus.broadcast({"type": "state", "run_id": run_id,
                           "nodes": {k: _canvas_node(v) for k, v in run["nodes"].items()},
                           "stats": run["stats"], "active": self.active(run),
@@ -421,9 +424,9 @@ class RunBook:
         every runner burned its retries against the broken artifact — the error
         never reached the author. Bounded: one refine per content source, one
         retry per node.
-        shortcut: markers live on the run dict (lost on core restart mid-run), and
-        literal-content writes are not refined — only `$from` chains; upgrade when
-        a live run shows one needing feedback."""
+        shortcut: literal-content writes are not refined — only `$from` chains;
+        upgrade when a live run shows one needing feedback. (The markers persist
+        with the snapshot — store.py's markers column.)"""
         n = run["nodes"][nid]
         if self.budget_breach(run):
             return                       # an out-of-budget run must end, not loop
@@ -770,16 +773,13 @@ async def _sync_tools() -> dict[str, Any]:
     return {"synced": sorted(found), "tools": TOOLS}
 
 
-_SKILL_NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
-
-
 @app.post("/skills")
 async def skills_create(body: SkillIn) -> dict[str, Any]:
     """The AI (or the UI) registers a NEW tool at runtime: a declarative spec
     (name, desc, required args, shell template) becomes a tool the planner can
     pick from the very next claim. A new tool's first use shows the 'unvetted'
     approval card unless it is auto-approved, keeping the human gate."""
-    if not _SKILL_NAME.match(body.name):
+    if not SKILL_NAME.match(body.name):
         raise HTTPException(400, f"bad skill name {body.name!r} (lowercase, digits, _)")
     if body.name in TOOLS and not TOOLS[body.name].get("dynamic"):
         raise HTTPException(409, f"{body.name!r} is a built-in tool")
@@ -902,6 +902,12 @@ def tool_cache_clear() -> dict[str, Any]:
 @app.post("/heartbeat")
 async def heartbeat(hb: HeartbeatIn) -> dict[str, Any]:
     agents.seen(hb.agent_id, run_id=hb.run_id, node_id=hb.node_id, phase=hb.phase)
+    run = RUNS.get(hb.run_id)
+    n = run["nodes"].get(hb.node_id) if run else None
+    if n is not None and n.state == NodeState.RUNNING and n.claimed_at:
+        # the heartbeat IS the lease renewal (agent/base.py's loop relies on it):
+        # work longer than claim_lease_seconds must not lose its node to the sweep
+        n.claimed_at = time.time()
     await bus.broadcast({"type": "agents", "agents": agents.public()})
     return {"ok": True}
 
@@ -1308,6 +1314,7 @@ async def claim(body: ClaimIn) -> dict[str, Any]:
             first.state = NodeState.RUNNING
             first.attempts += 1
             first.claimed_at = time.time()
+            first.claimed_by = body.agent_id   # reports from other agents 409
             store.log(run["id"], "info", "task", "core", body.agent_id,
                       f"Task: {body.agent_id} claimed {first.id}",
                       {"node": first.id, "type": "Task"})
@@ -1385,6 +1392,8 @@ async def report(run_id: str, nid: str, body: ResultIn) -> dict[str, Any]:
             # checked BEFORE the spend lands: a stale report must not eat the
             # run's llm_calls budget (it 409s — nothing was credited)
             raise HTTPException(409, f"stale report: {nid} is {n.state.value}, not RUNNING")
+        if body.agent_id and n.claimed_by and body.agent_id != n.claimed_by:
+            raise HTTPException(409, f"stale report: {nid} is claimed by {n.claimed_by}")
         run["stats"]["llm_calls"] += body.llm_calls
         run["stats"]["tokens_in"] = run["stats"].get("tokens_in", 0) + body.tokens_in
         run["stats"]["tokens_out"] = run["stats"].get("tokens_out", 0) + body.tokens_out
@@ -1456,15 +1465,17 @@ async def decompose(run_id: str, nid: str, body: DecomposeIn) -> dict[str, Any]:
                                      [c.model_dump() for c in body.children])
     if errs:
         raise HTTPException(400, errs)
-    # validate as a graph patch even when approvals are on: a bad decomposition
-    # must bounce into the agent's repair loop now, not into the user's dialog later
-    check = Patch(ops=[{"op": "add_node", "node": c.model_dump()} for c in children],
-                  reason=f"decompose {nid}")
-    _, verrs = apply_patch(run["nodes"], check, book.known_tools(run), POLICY["max_depth"],
-                           POLICY["max_nodes"], POLICY["auto_approve"])
-    if verrs:
-        raise HTTPException(400, verrs)
     if POLICY["approve_dag_edits"]:
+        # validate BEFORE parking: a bad decomposition must bounce into the
+        # agent's repair loop now, not into the user's dialog later. The direct
+        # path below is validated inside apply_decompose, under the lock — the
+        # same apply_patch call, so no second dry-run here.
+        check = Patch(ops=[{"op": "add_node", "node": c.model_dump()} for c in children],
+                      reason=f"decompose {nid}")
+        _, verrs = apply_patch(run["nodes"], check, book.known_tools(run), POLICY["max_depth"],
+                               POLICY["max_nodes"], POLICY["auto_approve"])
+        if verrs:
+            raise HTTPException(400, verrs)
         a = {"id": uuid.uuid4().hex[:8], "run_id": run_id, "node_id": nid, "kind": "patch",
              "tool": "", "args": {"children": [c.model_dump(mode="json") for c in children]},
              "status": "pending", "result": None, "created": time.time()}
@@ -1580,6 +1591,10 @@ async def decide(aid: str, body: DecisionIn) -> dict[str, Any]:
     a = store.approval(aid)
     if not a:
         raise HTTPException(404, "unknown approval")
+    body.decision = body.decision.strip().lower()   # 'Approve' from a hand-built
+    if body.decision not in ("approve", "reject"):  # request must not mean reject
+        raise HTTPException(400,
+                            f"decision must be 'approve' or 'reject', got {body.decision!r}")
     if aid in _DECIDING:
         raise HTTPException(409, "already being decided")
     if a["status"] != "pending":
