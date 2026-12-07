@@ -83,24 +83,37 @@ class Store:
 
     @_locked
     def save_run(self, run: dict[str, Any]) -> None:
-        self.db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        (run["id"], run["created"], run["intent"],
-                         zlib.compress(json.dumps(
-                             {k: v.model_dump() for k, v in run["nodes"].items()}).encode()),
-                         json.dumps(run["stats"]),
-                         run.get("phase", "executing"),
-                         json.dumps(run.get("constraints", [])),
-                         json.dumps(run.get("prompts", {})),
-                         json.dumps(run.get("params", {})),
-                         json.dumps({k: run[k] for k in
-                                     ("refined", "retried", "defer_retry") if k in run})))
+        # column-named UPSERT: other tools share this table (deployed DBs carry
+        # columns this code doesn't own) — never position-value INSERT, and only
+        # touch the columns the harness owns
+        self.db.execute(
+            "INSERT INTO runs (id, created, intent, nodes, stats, phase,"
+            "  constraints, prompts, params, markers) VALUES (?,?,?,?,?,?,?,?,?,?)"
+            "  ON CONFLICT(id) DO UPDATE SET created=excluded.created,"
+            "  intent=excluded.intent, nodes=excluded.nodes, stats=excluded.stats,"
+            "  phase=excluded.phase, constraints=excluded.constraints,"
+            "  prompts=excluded.prompts, params=excluded.params,"
+            "  markers=excluded.markers",
+            (run["id"], run["created"], run["intent"],
+             zlib.compress(json.dumps(
+                 {k: v.model_dump() for k, v in run["nodes"].items()}).encode()),
+             json.dumps(run["stats"]),
+             run.get("phase", "executing"),
+             json.dumps(run.get("constraints", [])),
+             json.dumps(run.get("prompts", {})),
+             json.dumps(run.get("params", {})),
+             json.dumps({k: run[k] for k in
+                         ("refined", "retried", "defer_retry") if k in run})))
         self.db.commit()
 
     @_locked
     def load_runs(self) -> dict[str, dict[str, Any]]:
         out = {}
+        rows = self.db.execute(
+            "SELECT id, created, intent, nodes, stats, phase, constraints,"
+            "  prompts, params, markers FROM runs")
         for rid, created, intent, nodes, stats, phase, cons, prompts, params, markers \
-                in self.db.execute("SELECT * FROM runs"):
+                in rows:
             try:
                 run = {"id": rid, "created": created, "intent": intent,
                        "phase": phase or "executing",

@@ -108,3 +108,24 @@ def test_corrupt_nodes_row_skipped_not_boot_bricking(tmp_path):
         (b"\xff\xfe not a snapshot",)).connection.commit()
     loaded = Store(db).load_runs()
     assert set(loaded) == {"r1"}          # r2 skipped, everything else boots
+
+
+def test_survives_columns_it_does_not_own(tmp_path):
+    """Deployed DBs share the runs table with other tools (extra columns added
+    after boot). Position-value INSERT/SELECT crashed at boot or clobbered the
+    foreign columns on every save — named columns fix both."""
+    db = tmp_path / "t.db"
+    st = Store(db)
+    st.db.execute("ALTER TABLE runs ADD COLUMN external INTEGER DEFAULT 0")
+    st.db.execute("ALTER TABLE runs ADD COLUMN ctx TEXT DEFAULT ''")
+    st.db.commit()
+    run = _run()
+    st.save_run(run)                      # INSERT path
+    st.db.execute("UPDATE runs SET external=1, ctx='foreign' WHERE id='r1'") \
+        .connection.commit()
+    run["intent"] = "edited"
+    st.save_run(run)                      # UPDATE path must not clobber them
+    loaded = Store(db).load_runs()
+    assert loaded["r1"]["intent"] == "edited"
+    row = st.db.execute("SELECT external, ctx FROM runs WHERE id='r1'").fetchone()
+    assert row == (1, "foreign")          # foreign columns untouched
