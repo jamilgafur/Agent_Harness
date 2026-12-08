@@ -108,6 +108,11 @@ services:
   ollama:
     image: ollama/ollama:latest
     restart: unless-stopped
+    gpus: all                      # GTX 1660 Ti (6GB) — same tuning as brain-ollama
+    environment:
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_CONTEXT_LENGTH: 8192
     volumes:
       - ollama_models:/root/.ollama
     networks: [default]
