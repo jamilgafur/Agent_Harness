@@ -7,11 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Compose-local Ollama** (`compose.yaml`): an `ollama` service on the default
-  network makes the default `OLLAMA_URL` (`http://ollama:11434`) real — the
-  harness runs with no external LLM dependency. Models persist in the
-  `ollama_models` volume; machines pointing elsewhere keep their `.env`
-  override.
+- **Runs on the box-wide shared Ollama** (`../ollama/compose.yaml`): the default
+  `OLLAMA_URL` (`http://ollama:11434`) resolves over `home-server-net` to the
+  one model server the harness and second_brain share — a single scheduler over
+  the 6GB GPU instead of per-stack Ollamas fighting over VRAM. Machines pointing
+  elsewhere keep their `.env` override.
 
 - **Context compression (`compress.py`)** — inspired by headroom: tool output
   is squashed before it enters any LLM prompt (judge, synthesis material,
