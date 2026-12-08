@@ -292,8 +292,139 @@ budget governor re-killing user-resumed runs within a second. The remaining
 gap is plan-shape variance at small scale — not a harness hang.
 
 Reproduce: `python examples/benchmark_decomposition.py --limit 3` (smoke, one
-model) — flags `--model --skip/--limit --out`. Suite + report live in the
-script; the settled-vs-reliability split prints per run.
+model) — flags `--model --skip/--limit --out --suite`. Suite + report live in
+the script; the settled-vs-reliability split prints per run.
+
+### The five-model sweep (2026-12-08)
+
+Same 12-task suite, every chat model on the shared Ollama box (temperature
+0.2, full suite per model; the two runs marked ◄ predate the decompose
+fallback described below):
+
+| model | arm | parts covered (48) | tasks fully correct (12) | calls/task | s/task | tree settled |
+|---|---|---|---|---|---|---|
+| qwen3.5:4b ◄ | flat | 47 (97%) | 11 | 1.0 | 26 | — |
+| qwen3.5:4b ◄ | tree | 44 (91%) | 8 | 6.6 | 243 | 12/12 |
+| qwen3:4b ◄ | flat | 45 (93%) | 9 | 1.0 | 11 | — |
+| qwen3:4b ◄ | tree | 0 (0%) | 0 | 36.0 | 399 | 0/12 |
+| qwen3:8b | flat | 46 (95%) | 10 | 1.0 | 27 | — |
+| qwen3:8b | tree | 39 (81%) | 9 | 11.9 | 650 | 10/12 |
+| llama3.1:8b | flat | 43 (89%) | 8 | 1.0 | 6 | — |
+| llama3.1:8b | tree | 36 (75%) | 4 | 10.3 | 84 | 10/12 |
+| qwen2.5:3b | flat | 44 (91%) | 8 | 1.0 | 1.5 | — |
+| qwen2.5:3b | tree | 37 (77%) | 5 | 10.9 | 30 | 9/12 |
+
+Three readings, largest first:
+
+1. **The tree's ceiling moved up sharply.** qwen3.5:4b is the first model to
+   settle 12/12 *and* stay grounded 12/12, and its 44/48 nearly doubles the
+   previous tree record (26/48). The funnel loss is fixable, not inherent.
+2. **Plan-step reliability is model-specific and brutal.** qwen3:4b and
+   qwen3.5:4b are near-twins in size, yet the tree settles 0/12 vs 12/12.
+   qwen3:4b fails at the plan step specifically: 1 node, depth 0, the full
+   36-call repair budget burned per task, empty heads. The tree arm is a
+   structured-output compliance test in disguise — gate it on a plan-capable
+   model (the fallback below now degrades those runs to a direct answer
+   instead of an empty head).
+3. **Where the tree settles, it now competes on content.** Settled-only
+   quality (reliability removed): qwen3:8b tree **39/40 vs flat 38/40** — the
+   first outright content win for the tree — and llama3.1:8b wins 2 tasks
+   head-to-head. But the flat arm asks once. On qwen2.5:3b (the only run with
+   token accounting) flat spent **215 tok/task vs the tree's 9,404** — 44×.
+
+So the claim still does not pay at small scale on this suite: the tree's
+settled-content wins are real but bought at ~10× the calls and 44× the
+tokens. That is exactly the suite's design limit, which is why the big-corpus
+suite exists below.
+
+**The decompose fallback, measured** (qwen3:4b tree arm, same 12 tasks):
+
+| repair strategy | parts (48) | tasks full | calls/task | s/task | settled |
+|---|---|---|---|---|---|
+| escalate empty heads (old) | 0 | 0/12 | 36.0 | 399 | 0/12 |
+| direct answer, no evidence | 0 | 0/12 | 13.9 | 240 | 12/12 |
+| gather once, then answer (now) | 45 (93%) | 9/12 | 13.0 | 160 | 12/12 |
+| *(flat arm, for reference)* | *47 (97%)* | *11/12* | *1.0* | *12* | *—* |
+
+The lesson is in row 2: an honest "answered directly" with **no evidence**
+still scores zero — a fallback has to gather before it answers. With one
+fallback gather the model that produced empty heads at 36 calls/task now
+settles 12/12 grounded 12/12, 2 parts behind flat, at −64% calls and −60%
+wall. The remaining tree cost is the plan-repair budget itself (4 plan
+attempts × parse retries ≈ 8.8K tok in/task), not the answer.
+
+### Where decomposition should win: the big-corpus suite (`--suite big`)
+
+The 12-task suite is deliberately hostile to the product claim: 4–5 sentence
+corpora fit in any context, so a tree can only move evidence around, never add
+it. The claim's home field is a task whose evidence **doesn't fit one
+attention span** — and that needs a comparison built for it. `--suite big`
+is that dataset:
+
+- **6 tasks × 4 extractable parts**, each fact on a **different page** of a
+  24-page document set (4 planted pages + 20 distractor pages of sibling
+  records carrying decoy numbers — the generator refuses any number that
+  could false-hit an expected substring, so scoring stays honest).
+- **Flat gets all 24 pages inline in one call** — the honest "one flat call"
+  arm. **The tree retrieves top-k pages per branch** through the same canned
+  seam as the small suite: whichever retrieval tool the plan picks
+  (`web_search` returns ranked pages, `read_file`/`shell` see the page
+  workspace). Retrieval is deliberately easy keyword matching — the measured
+  variable is structure, not retrieval engineering.
+- Scoring stays deterministic substring-per-part. **Corpus size is the knob**:
+  adding distractor pages widens flat's attention load and never the tree's —
+  this is where decomposition should finally come out ahead, in parts covered
+  per token spent.
+
+Reproduce: `python examples/benchmark_decomposition.py --suite big` (6 tasks,
+one model) — same `--model --skip/--limit --out` flags; the report now prints
+**measured tokens in/out per task per arm** (the provider's own counts), so
+the comparison is coverage-per-token, not just coverage.
+
+First measurements (2026-12-08, 24 pages per task, temperature 0.2):
+
+| model | arm | parts covered (24) | tasks fully correct (6) | calls/task | s/task | tok in/task | tok out/task |
+|---|---|---|---|---|---|---|---|
+| qwen3.5:4b | flat | 24 (100%) | 6 | 1.0 | 31 | 2,290 | 1,118 |
+| qwen3.5:4b | tree | 19 (79%) | 2 | 9.3 | 306 | 6,367 | 16,208 |
+| qwen2.5:3b | flat | 23 (95%) | 5 | 1.0 | 8 | 2,276 | 68 |
+| qwen2.5:3b | tree | 20 (83%) | 3 | 9.2 | 29 | 6,528 | 1,712 |
+| llama3.1:8b | flat | 24 (100%) | 6 | 1.0 | 21 | 2,024 | 81 |
+| llama3.1:8b | tree | 19 (79%) | 1 | 9.8 | 96 | 6,297 | 1,193 |
+
+Honest reading: **24 pages do not faze a single flat call** — 3B–8B models
+pull four scattered facts out of 2,300 tokens of distractor-laced material at
+95–100%, so at this size the claim still does not pay, and the tree still
+loses parts in its funnel (the same 3/4-on-several-tasks pattern) at ~3× the
+tokens in and 10–150× the tokens out. Two things this suite adds even so:
+reliability is no longer the story (trees settle 6/6, 6/6, 5/6), and the
+comparison is now **coverage-per-token** — which is the axis decomposition has
+to win on, since it will never win on calls. The crossover needs a corpus that
+actually strains one context: `--pages N` is the knob, and the ladder below
+climbs it.
+
+**The corpus ladder** (qwen2.5:3b, 6 tasks each, `--pages` = distractor pages
+per task; tree input is top-k retrieval per branch, so it is corpus-independent
+by construction):
+
+| corpus | flat parts (24) | tree parts (24) | flat tok in | tree tok in | flat wins | tree wins |
+|---|---|---|---|---|---|---|
+| 24 pages (`--pages 20`) | 23 (95%) | 20 (83%) | 2,276 | 6,528 | 3 | 0 |
+| 44 pages (`--pages 40`) | 23 (95%) | 20 (83%) | 4,277 | 6,242 | 3 | 0 |
+| 64 pages (`--pages 60`) | 21 (87%) | 20 (83%) | 6,268 | 6,705 | 2 | 1 |
+
+This is the crossover forming, exactly as the mechanism predicts: **flat's
+input tokens grow linearly with the corpus (2.3K → 6.3K) and its coverage
+falls as the haystack grows (95% → 87%), while the tree pays a constant ~6.3K
+and never moves (20/24 at every size)** — and at 64 pages it wins a task
+head-to-head (4/4 vs 3/4). Input-token parity arrives around 60 pages; past
+it the tree should be both cheaper and more stable. What the tree still loses
+is its own funnel (branch summaries dropping parts on the way to the head) —
+not retrieval, and not reliability: qwen3.5:4b's 44/48 shows that gap is
+fixable. Wall time still favors flat (≈3× on a single-slot runner); with
+`AGENT_THREADS` and an endpoint that serves concurrent requests the tree's
+independent branches overlap and that ratio shrinks toward the tree's critical
+path, not its call count.
 
 ## Live intent E2E (`examples/intent-e2e.sh`)
 
@@ -482,6 +613,7 @@ you'd actually change. `HARNESS_CONFIG` overrides any config/policy key as JSON.
 | `HARNESS_CONFIG` | — | core, agent | JSON override of any config/policy key |
 | `COMPOSE_PROFILES` | — | host | `local-ollama` to bundle a GPU ollama |
 | `POLL_INTERVAL` | `2` | agent | Seconds between claims |
+| `AGENT_THREADS` | `3` | agent | Concurrent nodes per agent process (independent branches in parallel) |
 | `APPROVAL_TIMEOUT` | `1800` | agent | Seconds before an unanswered card frees the agent |
 | `OLLAMA_MAX_QUEUE` | `8` | ollama | Excess requests 503 fast (protects a single-slot runner) |
 | `LLM_JSON_NUM_PREDICT` | `768` | agent | Token cap for structured (JSON) replies |
@@ -532,7 +664,15 @@ Core is a plain-JSON REST API (see `harness/models.py` for request bodies):
 
 ## Parallel workers
 
-One agent container = one node at a time. For parallel leaf work:
+Independent branches run concurrently in two ways:
+
+1. **Inside one agent** — each worker claims up to `AGENT_THREADS` nodes at
+   once (default 3) and handles them on parallel threads. The heartbeat renews
+   *every* held claim lease, so slow LLM calls never lose their node to a
+   requeue. Wall-clock gains need an endpoint that serves concurrent requests
+   (Ollama `OLLAMA_NUM_PARALLEL>1`, several models, or BYOK); a single-slot
+   runner just queues the calls.
+2. **Across agents** — scale containers:
 
 ```sh
 docker compose up -d --scale agent=3    # N workers, N leaves running at once
@@ -541,7 +681,7 @@ docker compose up -d --scale agent=3    # N workers, N leaves running at once
 Claims are atomic (an agent never re-claims a node it redirected); each worker
 registers as `agent-<hostname>`; `max_agents` is the concurrency gate,
 `GET /autosize` suggests a number from measured LLM latency. Long LLM calls keep their claim alive via the 5s heartbeat — each beat renews
-the claim lease.
+the claim lease (all held leases, per worker).
 
 ## Security
 

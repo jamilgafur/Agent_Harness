@@ -7,6 +7,7 @@ with your own API key (BYOK). `make_llm(cfg)` picks between them.
 """
 import json
 import os
+import threading
 from typing import Any
 
 import httpx
@@ -29,7 +30,20 @@ class LLMAPIError(RuntimeError):
 
 
 class LLM:
+    def tl_counts(self) -> list[int]:
+        """This thread's [calls, tokens_in, tokens_out] on the shared client:
+        when one agent handles several nodes concurrently, per-node usage must
+        be attributed per thread, not from the shared counters."""
+        tl = getattr(self, "_tl", None)
+        if tl is None:      # instances built without __init__ (tests, seams)
+            tl = self._tl = threading.local()
+        c = getattr(tl, "counts", None)
+        if c is None:
+            c = tl.counts = [0, 0, 0]
+        return c
+
     def __init__(self, url: str, model: str, timeout: float = 300.0):
+        self._tl = threading.local()
         self.client = ollama.Client(host=url, timeout=timeout)
         self.model = model
         self.endpoint = url
@@ -46,6 +60,7 @@ class LLM:
         to Ollama's `format` (structured outputs) instead of prose-described JSON.
         num_predict > 0 caps the reply length."""
         self.calls += 1
+        self.tl_counts()[0] += 1
         kw: dict[str, Any] = {}
         if json_mode:
             kw["format"] = schema if schema else "json"
@@ -64,6 +79,9 @@ class LLM:
         )
         self.tokens_in += r.get("prompt_eval_count", 0) or 0
         self.tokens_out += r.get("eval_count", 0) or 0
+        tl = self.tl_counts()
+        tl[1] += r.get("prompt_eval_count", 0) or 0
+        tl[2] += r.get("eval_count", 0) or 0
         return r["message"]["content"]
 
     def chat_json(self, system: str, prompt: str, repairs: int = 2,
@@ -101,6 +119,7 @@ class OpenAICompatLLM(LLM):
     fallback if such a provider shows up."""
 
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 300.0):
+        self._tl = threading.local()
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
@@ -116,6 +135,7 @@ class OpenAICompatLLM(LLM):
              schema: dict[str, Any] | None = None,
              num_predict: int = 0) -> str:
         self.calls += 1
+        self.tl_counts()[0] += 1
         body: dict[str, Any] = {
             "model": model or self.model,
             "messages": [{"role": "system", "content": system},
@@ -136,6 +156,9 @@ class OpenAICompatLLM(LLM):
         u = data.get("usage") or {}
         self.tokens_in += u.get("prompt_tokens", 0) or 0
         self.tokens_out += u.get("completion_tokens", 0) or 0
+        tl = self.tl_counts()
+        tl[1] += u.get("prompt_tokens", 0) or 0
+        tl[2] += u.get("completion_tokens", 0) or 0
         return (data["choices"][0]["message"]["content"] or "")
 
 

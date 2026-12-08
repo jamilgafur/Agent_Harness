@@ -72,13 +72,15 @@ def _material(inputs: dict[str, Any], limit: int = 6500) -> str:
         if res is None:
             continue
         res = squash_val(res)   # log/JSON noise stays out of the model's context
-        if isinstance(res, dict) and isinstance(res.get("results"), list):
+        if isinstance(res, dict) and "text" in res:
+            # synthesized text first (train of thought): a fallback result also
+            # carries raw hits, but the summary is what should climb to parents
+            body = str(res["text"])
+        elif isinstance(res, dict) and isinstance(res.get("results"), list):
             body = "\n".join(
                 f"- {x.get('title','')}: {x.get('url','')}\n  "
                 + ((x.get("page_text") or x.get("snippet") or "")[:700])
                 for x in res["results"][:8])
-        elif isinstance(res, dict) and "text" in res:
-            body = str(res["text"])
         elif isinstance(res, dict) and "content" in res:
             body = str(res["content"])
         elif isinstance(res, dict) and any(isinstance(x, dict) and x.get("text")

@@ -7,6 +7,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Big-corpus benchmark suite (`--suite big`)** — the comparison where
+  decomposition should win: 6 tasks × 4 parts, each fact on a different page
+  of a 24-page document set (20 distractor pages with decoy numbers the scorer
+  can never false-hit). Flat takes all pages in one call; the tree retrieves
+  top-k pages per branch. `--pages N` is the corpus-size knob (distractor
+  pages per task). `examples/benchmark_decomposition.py` reports
+  **measured tokens in/out per task per arm** so the comparison is
+  coverage-per-token.
+- **Concurrent independent branches (`AGENT_THREADS`, default 3)** — one
+  agent process claims and handles several nodes at once on parallel threads;
+  the heartbeat renews *every* held claim lease so slow calls never lose their
+  node to a requeue. Per-node LLM usage is attributed per thread
+  (`LLM.tl_counts`) and stays exact under concurrency.
+
 - **Runs on the box-wide shared Ollama** (`../ollama/compose.yaml`): the default
   `OLLAMA_URL` (`http://ollama:11434`) resolves over `home-server-net` to the
   one model server the harness and second_brain share — a single scheduler over
@@ -153,6 +167,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Graceful degradation when a plan never validates** (`worker.py`): after
+  the decompose retries are exhausted the node now runs the minimal decomposed
+  step itself — one gather (`web_search`, only when nothing was gathered yet),
+  then ONE direct answer marked "answered directly" in the text and
+  `decompose fallback` in the hint — instead of escalating an empty head. The
+  old path burned up to 36 LLM calls per stubborn node and returned nothing
+  (measured: qwen3:4b scored 0/48 at 36 calls/task). The fallback keeps its
+  gather results on the node so grounding checks stay honest. Failure with no
+  producible answer still reports FAILED and escalates, as before.
 - **UI text is legible: rem type scale** (`static/index.html`): every HTML
   font size now derives from `--fs-*` tokens, raised across the board (body
   13→15px, hard floor 12px — the 9–10px labels are gone; log/inspector 11.5→13px,

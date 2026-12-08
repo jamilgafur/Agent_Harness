@@ -1731,3 +1731,186 @@ def test_unanswered_patch_card_reports_failed_instead_of_wedging(monkeypatch):
              "prompts": {}, "params": {}})
     assert reports and reports[0][0][2] == "FAILED"   # node freed to re-enter repair
     assert "approval" in reports[0][1]["hint"]
+
+
+# ---------- graceful degradation + concurrent claims (efficiency batch) ----------
+def test_decompose_fallback_answers_directly_instead_of_escalating(monkeypatch):
+    """A plan that never validates must degrade to ONE direct answer (DONE,
+    marked "answered directly") instead of escalating an empty head after a
+    dozen calls per claim — live: qwen3:4b burned 36 calls/task and scored 0/48."""
+    from harness.agent import base as base_mod
+
+    class R400:
+        status_code = 400
+        text = "nope"
+
+        def json(self):
+            return {"detail": ["nope"]}
+
+    class Http:
+        def post(self, path, json=None):
+            return R400()
+
+    class Llm:
+        calls = 0
+
+    monkeypatch.setitem(base_mod.POLICY, "max_repairs", 1)
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    a.decompose = lambda *args, **kw: {"children": [{"intent": "child"}]}
+    a._ensure_guide = lambda *args, **kw: None
+    a._upstream = lambda rid, node: {}
+    a._write_answer = lambda *args, **kw: "the direct answer with 1876 in Valdara, by Brandt"
+    reports = []
+    a.report = lambda *args, **kw: reports.append((args, kw))
+    a.handle({"run_id": "r",
+              "node": {"id": "root", "intent": "task", "tool": None, "attempts": 0},
+              "inputs": {}, "tools": {}, "max_depth": 17})
+    assert len(reports) == 1
+    args, kw = reports[0]
+    assert args[2] == "DONE"
+    assert "answered directly" in kw["result"]["text"]
+    assert "the direct answer" in kw["result"]["text"]
+    assert "decompose fallback" in kw["hint"]
+
+
+def test_decompose_fallback_reports_failed_when_no_answer_is_producible(monkeypatch):
+    """The fallback keeps the old honest failure when even the direct answer
+    cannot be produced (the escalate path survives)."""
+    from harness.agent import base as base_mod
+
+    class R400:
+        status_code = 400
+        text = "nope"
+
+        def json(self):
+            return {"detail": ["nope"]}
+
+    class Http:
+        def post(self, path, json=None):
+            return R400()
+
+    class Llm:
+        calls = 0
+
+    monkeypatch.setitem(base_mod.POLICY, "max_repairs", 1)
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    a.decompose = lambda *args, **kw: {"children": [{"intent": "child"}]}
+    a._ensure_guide = lambda *args, **kw: None
+    a._upstream = lambda rid, node: {}
+    reports = []
+    a.report = lambda *args, **kw: reports.append((args, kw))
+    a.handle({"run_id": "r",
+              "node": {"id": "root", "intent": "task", "tool": None, "attempts": 0},
+              "inputs": {}, "tools": {}, "max_depth": 17})
+    assert reports[0][0][2] == "FAILED"
+    assert "cannot decompose" in reports[0][1]["hint"]
+
+
+def test_heartbeat_beats_every_held_lease():
+    """Concurrent handle() threads hold one claim lease each — the heartbeat
+    must renew ALL of them or the extras requeue mid-call and run twice."""
+    import threading
+    import time
+
+    class Http:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, path, json=None):
+            self.posts.append(json)
+
+            class R:
+                status_code = 200
+            return R()
+
+    a = object.__new__(Agent)
+    a.http, a.phase = Http(), "idle"
+    a.position = {"run_id": "", "node_id": ""}
+    a._set("writing", "r1", "n1")
+    a._set("executing", "r2", "n2")
+    threading.Thread(target=a._heartbeat_loop, daemon=True).start()
+    time.sleep(0.05)
+    seen = {(p.get("run_id"), p.get("node_id")) for p in a.http.posts}
+    assert ("r1", "n1") in seen and ("r2", "n2") in seen
+    a._release("n1")
+    assert a._held == {"n2": {"run_id": "r2", "node_id": "n2", "phase": "executing"}}
+    a._release("n2")
+    assert a.phase == "idle" and not a._held
+
+
+def test_per_thread_llm_counters_attribute_concurrent_nodes():
+    """One shared LLM client, several handle() threads: each thread's usage must
+    be countable in isolation (report() takes per-node deltas from these)."""
+    class Llm:
+        def __init__(self):
+            self._tl = __import__("threading").local()
+
+        tl_counts = __import__("harness.llm", fromlist=["LLM"]).LLM.tl_counts
+
+    llm = Llm()
+    out = {}
+
+    def worker():
+        c = llm.tl_counts()
+        c[0] += 1
+        c[1] += 10
+        out[__import__("threading").get_ident()] = list(llm.tl_counts())
+
+    ts = [__import__("threading").Thread(target=worker) for _ in range(3)]
+    [t.start() or t.join() for t in ts]
+    assert all(v == [1, 10, 0] for v in out.values())
+    assert llm.tl_counts() == [0, 0, 0]   # the main thread saw none of it
+
+
+def test_decompose_fallback_gathers_once_before_answering(monkeypatch):
+    """With no gatherers ever planned there is no evidence — the fallback must
+    make the minimal decomposed step itself (ONE web_search, then answer from
+    it), or it honestly answers "no material" and scores nothing (measured on
+    qwen3:4b: settled but 0/48 parts)."""
+    from harness.agent import base as base_mod
+
+    class R400:
+        status_code = 400
+        text = "nope"
+
+        def json(self):
+            return {"detail": ["nope"]}
+
+    class Http:
+        def __init__(self):
+            self.posts = []
+
+        def post(self, path, json=None):
+            self.posts.append((path, json))
+            return R400()
+
+    class Llm:
+        calls = 0
+
+    monkeypatch.setitem(base_mod.POLICY, "max_repairs", 1)
+    a = object.__new__(Agent)
+    a.llm, a.http = Llm(), Http()
+    a.decompose = lambda *args, **kw: {"children": [{"intent": "child"}]}
+    a._ensure_guide = lambda *args, **kw: None
+    a._upstream = lambda rid, node: {}
+    gathered = {}
+    a.exec_via_core = lambda rid, node: gathered.update(node) or {
+        "rc": 0, "results": [{"title": "t", "url": "https://canned.local/doc",
+                              "page_text": "built 1876 in Valdara"}]}
+    seen = {}
+    a._write_answer = lambda rid, node, ctx, material, *rest: seen.update(
+        {"ctx": ctx, "material": material}) or \
+        "The tower was built in 1876 in Valdara by Brandt with a 1.2 meter mirror"
+    reports = []
+    a.report = lambda *args, **kw: reports.append((args, kw))
+    a.handle({"run_id": "r",
+              "node": {"id": "root", "intent": "when built?", "tool": None, "attempts": 0},
+              "inputs": {}, "tools": {"web_search": {"required": ["query"]}},
+              "max_depth": 17})
+    assert gathered["tool"] == "web_search" and "when built?" in gathered["args"]["query"]
+    assert "built 1876 in Valdara" in seen["material"]     # answer built ON evidence
+    result = reports[0][1]["result"]
+    assert reports[0][0][2] == "DONE" and "answered directly" in result["text"]
+    assert result["results"][0]["url"] == "https://canned.local/doc"   # grounding trail

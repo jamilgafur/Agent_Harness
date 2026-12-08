@@ -21,10 +21,12 @@ audited (nodes, depth, grounding) with the same checks as examples/audit_run.py.
   python examples/benchmark_decomposition.py                    # qwen2.5:3b @ localhost
   MODEL=llama3.1:8b python examples/benchmark_decomposition.py  # another model
   python examples/benchmark_decomposition.py --limit 2          # smoke run
+  python examples/benchmark_decomposition.py --suite big        # big-corpus suite
 """
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -154,6 +156,236 @@ SUITE: list[dict] = [
      "parts": {"height": "18", "range": "21", "keeper": "Eskhar", "automated": "1980"}},
 ]
 
+# ---------- big-corpus suite: where decomposition SHOULD win ----------
+# Small corpora fit in one context, so the tree can only move evidence around
+# (README's honest reading). BIG_SUITE is the product claim's home field: each
+# task's four facts live on four DIFFERENT pages of a 20+-page document set
+# dense with sibling records and decoy numbers. Flat must hold every page in
+# one context; the tree retrieves top-k pages per branch. Corpus size is the
+# knob — more distractor pages widen flat's attention load, never the tree's.
+
+_BIG_TASKS: list[dict] = [
+    {"q": "Report four facts about the Vellmar lift bridge: the year it was "
+          "completed, its tower height in meters, the company that operates it, "
+          "and its last inspection grade.",
+     "parts": {"year completed": "1932", "tower height": "74.5",
+               "operator": "Brennmark", "inspection grade": "B-2"},
+     "pages": {
+         "vellmar-construction.md":
+             "The Vellmar lift bridge was completed in 1932 after six winters of "
+             "pile work across the throat of Vellmar sound. The approach viaduct "
+             "was lengthened in 1958. Opening-day speeches were recorded on wax "
+             "cylinders now held at the sound museum.",
+         "vellmar-towers.md":
+             "Each of the two lift towers rises 74.5 meters above the waterline, "
+             "carrying counterweights in enclosed shafts. The south tower gained "
+             "a maintenance lift in 1971. Ice shields were added after the "
+             "freeze of 1985.",
+         "vellmar-operations.md":
+             "Since the late 1960s the crossing has been operated under charter "
+             "by Brennmark Lift Co., a regional concern that also runs the "
+             "Kolmara ferry. Tolls were last revised by the sound authority in "
+             "committee, against the operator's objection.",
+         "vellmar-inspections.md":
+             "The last full inspection, closed out in 2021, graded the span B-2 "
+             "with a note on deck drainage. Earlier gradings never dropped below "
+             "the third tier. The inspection dossiers are public record.",
+     }},
+    {"q": "Report four facts about the Okhessa glider: the year of its first "
+          "flight, its wingspan in meters, its lead designer, and the test "
+          "airfield where it flew.",
+     "parts": {"first flight": "1974", "wingspan": "19.3",
+               "designer": "Vossek", "test airfield": "Durra"},
+     "pages": {
+         "okhessa-flight-log.md":
+             "The first flight of the Okhessa glider is logged on 3 May 1974, a "
+             "twenty-six minute sortie that ended in a crosswind landing. The "
+             "prototype carried a flight recorder ahead of its class. Three "
+             "further flights were logged that summer.",
+         "okhessa-airframe.md":
+             "The Okhessa's wings span 19.3 meters of spruce-and-fabric "
+             "construction, unusually slender for a training glider. The "
+             "tailplane was widened after the second prototype. Control cables "
+             "run entirely within the fuselage.",
+         "okhessa-design-office.md":
+             "Lead designer Mara Vossek drew the Okhessa at the guild office in "
+             "Hesthaven, working from her 1969 sailplane studies. She left the "
+             "programme before the third prototype flew.",
+         "okhessa-testfields.md":
+             "Trials moved to the Durra Flats airfield after the summer storms "
+             "wrecked the coastal strip. The glider never entered production; "
+             "the two surviving airframes hang in regional museums.",
+     }},
+    {"q": "Report four facts about the Hallenbeck salt mine: its shaft depth in "
+          "meters, the year it opened, the surname of its first foreman, and the "
+          "grade of salt it produces.",
+     "parts": {"shaft depth": "812", "opened": "1889",
+               "first foreman": "Kesmar", "salt grade": "AA-1"},
+     "pages": {
+         "hallenbeck-shafts.md":
+             "The main shaft of the Hallenbeck salt mine bottoms out at 812 "
+             "meters beneath the pan. Ventilation galleries were re-cut in the "
+             "1930s. The pump house keeps the lower galleries dry to this day.",
+         "hallenbeck-opening.md":
+             "The mine opened in 1889 with a lantern ceremony that drew crowds "
+             "from three parishes, two years behind the promoter's promise. The "
+             "first carts of rock salt went out by barge that autumn.",
+         "hallenbeck-foremen.md":
+             "First foreman Ollen Kesmar ran the pit for nineteen years and "
+             "kept the shift books himself. His successors shortened the night "
+             "shift after the 1902 gas scare.",
+         "hallenbeck-product.md":
+             "Hallenbeck salt is graded AA-1 for table use, with the darker "
+             "grades going to the chemical works downriver. The grading line "
+             "has been rebuilt twice.",
+     }},
+    {"q": "Report four facts about the Pellmore dish array: the diameter of each "
+          "dish in meters, the year the array was commissioned, its director's "
+          "surname, and the catalogue code of its first survey.",
+     "parts": {"dish diameter": "38.2", "commissioned": "1966",
+               "director": "Amadi", "survey code": "PM-1"},
+     "pages": {
+         "pellmore-dishes.md":
+             "Each of the Pellmore array's dishes measures 38.2 meters across "
+             "the rim, with backing structures recast in the 1990s. Feed horns "
+             "were replaced twice. The dishes sit on a shared clock drive.",
+         "pellmore-commissioning.md":
+             "The array was commissioned in 1966 at a ceremony broadcast on long "
+             "wave. Construction had overrun its estimate by a wide margin. The "
+             "first receivers were cooled with liquid nitrogen.",
+         "pellmore-directors.md":
+             "Director Femi Amadi oversaw the 2004 receiver upgrade and the "
+             "archive digitisation. The post has rotated between the physics "
+             "faculty and the observatory board.",
+         "pellmore-surveys.md":
+             "The first sky survey, catalogued PM-1, ran for two years and "
+             "filled nine ledgers of source positions. Later catalogues used "
+             "the PM prefix with running numbers.",
+     }},
+    {"q": "Report four facts about the grain ship Redwater Bay: the year it was "
+          "launched, its beam in meters, the surname of its first captain, and "
+          "its hull class code.",
+     "parts": {"launched": "1953", "beam": "12.7",
+               "first captain": "Nordvik", "hull class": "R-4"},
+     "pages": {
+         "redwater-launch.md":
+             "The Redwater Bay slid down the ways in 1953 before a crowd of mill "
+             "workers, the last hull the yard finished under its old name. She "
+             "was refitted for diesel in the following decade.",
+         "redwater-dimensions.md":
+             "The ship's beam measures 12.7 meters, narrow for a bulk carrier of "
+             "her hold volume. Loaded draft was the limiting factor on the river "
+             "runs. Her holds carried grain and occasional potash.",
+         "redwater-crew.md":
+             "First captain Solveig Nordvik kept the Redwater Bay on the lakes "
+             "run for eleven seasons before moving ashore. Crew lists survive "
+             "in the shipping office archive.",
+         "redwater-class.md":
+             "She carries hull class R-4, the reinforced-frames designation for "
+             "winter routing. Class was re-verified at every five-year survey "
+             "until the ship was broken up.",
+     }},
+    {"q": "Report four facts about the Silverpine wind farm: the year it was "
+          "commissioned, its rotor diameter in meters, the surname of the "
+          "engineer who sited it, and its grid connection code.",
+     "parts": {"commissioned": "2019", "rotor diameter": "112.4",
+               "engineer": "Okonkwo", "grid code": "SP-9"},
+     "pages": {
+         "silverpine-commissioning.md":
+             "Silverpine was commissioned in 2019, eleven months after the "
+             "access road washed out. The opening delayed the first full "
+             "quarter of generation statistics.",
+         "silverpine-rotors.md":
+             "The turbines spin 112.4-meter rotors tuned for the ridge's gust "
+             "profile. Blade de-icing was retrofitted after the first winter. "
+             "Tip speed is capped below the permit limit.",
+         "silverpine-siting.md":
+             "Siting engineer Adaeze Okonkwo rejected the first two ridgelines "
+             "on turbulence grounds. Her met-mast survey of two winters remains "
+             "the reference dataset for the site.",
+         "silverpine-grid.md":
+             "The farm's point of connection is registered as SP-9 at the "
+             "Kellerton substation. Curtailment rules changed twice since "
+             "registration; the code has not.",
+     }},
+]
+
+_DISTRACTOR_SITES = ["Calvare", "Ostrad", "Melnitz", "Vaskir", "Dunhallow",
+                     "Rillmoor", "Tessik", "Bramvel", "Stavvik", "Eldermere",
+                     "Kolmara", "Harven", "Pellwick", "Drossau", "Innemark", "Talbek"]
+_DISTRACTOR_PEOPLE = ["Savren", "Halbrecht", "Yennek", "Drovn", "Ilvare",
+                      "Mortensen", "Talvi", "Rasker", "Ollenby", "Petrakis"]
+_DISTRACTOR_ATTRS = ["clearance", "span", "depth", "rotation", "yield",
+                     "tonnage", "grade", "range", "draft", "pitch"]
+_DISTRACTOR_TEMPLATES = (
+    "The {site} record was revised in {year1} after surveyors flagged the "
+    "{attr1} figure. Its return is listed as {num1}, well outside the band "
+    "recorded at {site2}. A dispute over the {attr2} ran through the {year2} "
+    "committee minutes and was never reconciled with the {obj} ledger, which "
+    "still carries {num2}. The {year3} re-survey settled little; local accounts "
+    "of the {attr1} differ from the official return by {num3}.",
+    "Inspection of the {site} works began in {year1}, when the {obj} return was "
+    "found understated. Repairs consumed {num1} and ran until {year2}. The "
+    "neighbouring {site2} reported an {attr1} of {num2}, a figure the {year3} "
+    "board disputed in favour of {num3}. {people} chaired the review and "
+    "ordered a fresh survey of the {attr2}.",
+    "Records for {site} are incomplete: the {year1} inventory lists {num1} "
+    "while the {obj} return gives {num2}. Both were superseded in {year2} when "
+    "{people} measured the {attr1} at {num3}. The {site2} comparison of {year3} "
+    "found the {attr2} unchanged despite the flagged discrepancy.",
+)
+
+
+def _decoy(rng: random.Random, avoid: tuple[str, ...], lo: int, hi: int) -> str:
+    """A number that can never false-hit any expected substring."""
+    while True:
+        s = str(rng.randint(lo, hi))
+        if not any(a.lower() in s.lower() for a in avoid):
+            return s
+
+
+def _pick(rng: random.Random, pool: list[str], avoid: tuple[str, ...]) -> str:
+    while True:
+        s = rng.choice(pool)
+        if not any(a.lower() in s.lower() for a in avoid):
+            return s
+
+
+def _distractor_page(rng: random.Random, avoid: tuple[str, ...], n: int) -> tuple[str, str]:
+    """Sibling-record noise: same domain vocabulary, none of the task's answers."""
+    for _ in range(50):
+        site, site2 = _pick(rng, _DISTRACTOR_SITES, avoid), _pick(rng, _DISTRACTOR_SITES, avoid)
+        text = _DISTRACTOR_TEMPLATES[n % len(_DISTRACTOR_TEMPLATES)].format(
+            site=site, site2=site2, people=_pick(rng, _DISTRACTOR_PEOPLE, avoid),
+            attr1=_pick(rng, _DISTRACTOR_ATTRS, avoid),
+            attr2=_pick(rng, _DISTRACTOR_ATTRS, avoid), obj="works",
+            year1=_decoy(rng, avoid, 1850, 2020), year2=_decoy(rng, avoid, 1850, 2020),
+            year3=_decoy(rng, avoid, 1850, 2020), num1=_decoy(rng, avoid, 3, 9999),
+            num2=_decoy(rng, avoid, 3, 9999), num3=_decoy(rng, avoid, 3, 9999))
+        if not any(a.lower() in text.lower() for a in avoid):   # belt and braces
+            return f"{site.lower()}-survey-{n}.md", text
+    raise AssertionError("distractor generator could not avoid expected substrings")
+
+
+def _build_big_suite(distractors: int = 20) -> list[dict]:
+    """distractors = the corpus-size knob: each extra page widens flat's
+    attention load and never the tree's (top-k retrieval per branch)."""
+    out = []
+    for i, t in enumerate(_BIG_TASKS):
+        rng = random.Random(9000 + i)
+        avoid = tuple(t["parts"].values())
+        pages = dict(t["pages"])
+        n = 0
+        while len(pages) < len(t["pages"]) + distractors:
+            name, text = _distractor_page(rng, avoid, n)
+            pages[name] = text
+            n += 1
+        out.append({"q": t["q"], "parts": t["parts"], "pages": pages})
+    return out
+
+
+BIG_SUITE = _build_big_suite()
+
 FLAT_SYS = ("You are a careful analyst. Answer EVERY part of the question using ONLY "
             "the provided material. Number each part.")
 
@@ -168,8 +400,15 @@ def score(answer: str, parts: dict[str, str]) -> dict:
 
 
 # ---------- flat arm: one call, everything at once ----------
+def material(task: dict) -> str:
+    """The flat arm's one-shot material: the whole corpus, labelled."""
+    if "pages" in task:
+        return "\n\n".join(f"### {name}\n{text}" for name, text in task["pages"].items())
+    return task["corpus"]
+
+
 def run_flat(llm, task: dict) -> dict:
-    ask = (f"Material:\n{task['corpus']}\n\nQuestion: {task['q']}")
+    ask = (f"Material:\n{material(task)}\n\nQuestion: {task['q']}")
     t0 = time.time()
     answer = llm.chat(FLAT_SYS, ask, json_mode=False, model=getattr(llm, "model", ""),
                       temperature=0.2).strip()
@@ -180,6 +419,23 @@ def run_flat(llm, task: dict) -> dict:
 # ---------- tree arm: the real pipeline ----------
 _CORPUS = {"text": ""}
 _FILES: dict[str, str] = {}
+_PAGES: dict[str, str] = {}   # big suite: one file per page; empty for small suite
+
+
+def _rank(query: str) -> list[tuple[str, str]]:
+    """Keyword retrieval over the big-suite pages. Deliberately easy — the
+    measured variable is structure, not retrieval engineering. Prefix matching
+    (tower~towers) keeps the seam from inventing a vocabulary problem."""
+    terms = {w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) > 3}
+
+    def sc(item: tuple[str, str]) -> int:
+        name, text = item
+        words = set(re.findall(r"[a-z0-9]+", (name + " " + text).lower()))
+        return sum(1 for t in terms if any(w.startswith(t) or t.startswith(w)
+                                           for w in words))
+
+    ranked = sorted(_PAGES.items(), key=lambda kv: (-sc(kv), kv[0]))
+    return [kv for kv in ranked if sc(kv) > 0]
 
 
 def _run_shell(cmd: str) -> dict:
@@ -203,9 +459,18 @@ async def _canned_exec(tool, args):
     results — tool-choice luck is not the variable being measured."""
     name = Path(args.get("path", "")).name
     if tool == "web_search":
+        if _PAGES:   # big suite: real retrieval shape — top-k pages, unique urls
+            return {"rc": 0, "results": [
+                {"title": n, "url": f"https://canned.local/{n}", "page_text": t}
+                for n, t in _rank(args.get("query", ""))[:3]]}
         return {"rc": 0, "results": [{"title": "source document", "url": "https://canned.local/doc",
                                       "page_text": _CORPUS["text"]}]}
     if tool == "read_file":
+        if _PAGES:
+            if name in _PAGES:
+                return {"content": _PAGES[name]}
+            ranked = _rank(name)
+            return {"content": ranked[0][1] if ranked else _CORPUS["text"]}
         return {"content": _FILES.get(name, _CORPUS["text"])}
     if tool == "write_file":
         _FILES[name] = args.get("content", "")
@@ -225,8 +490,12 @@ class TreeAgent(Agent):
 
 def run_tree(llm, task: dict, tc: TestClient, run_id: str) -> dict:
     """Drive one full harness run for the task and return outcome + audit stats."""
-    _CORPUS["text"] = task["corpus"]
+    _CORPUS["text"] = material(task)
     _FILES.clear()
+    _PAGES.clear()
+    _PAGES.update(task.get("pages", {}))
+    if _PAGES:   # shell tools (grep/cat over the workspace) see the pages too
+        _FILES.update(_PAGES)
     agent = TreeAgent.__new__(TreeAgent)
     agent.llm, agent.http = llm, _InProc(tc)
     agent.phase, agent.position = "idle", {"run_id": "", "node_id": ""}
@@ -305,12 +574,15 @@ def report(rows: list[dict], model: str) -> str:
         full = sum(1 for r in rs if r["covered"] == r["total"])
         calls = sum(r["calls"] for r in rs) / (len(rs) or 1)   # --skip past the end: empty
         secs = sum(r["seconds"] for r in rs) / (len(rs) or 1)
+        tin = sum(r.get("tokens_in", 0) for r in rs) / (len(rs) or 1)
+        tout = sum(r.get("tokens_out", 0) for r in rs) / (len(rs) or 1)
         return (f"| {arm} | {cov}/{tot} ({100 * cov // tot if tot else 0}%) | {full}/{len(rs)} | "
-                f"{calls:.1f} | {secs:.1f} |")
+                f"{calls:.1f} | {secs:.1f} | {tin:.0f} | {tout:.0f} |")
 
     lines = [f"Model: {model}", "",
-             "| arm | parts covered | tasks fully correct | calls/task | s/task |",
-             "|---|---|---|---|---|", agg("flat"), agg("tree")]
+             "| arm | parts covered | tasks fully correct | calls/task | s/task "
+             "| tok in/task | tok out/task |",
+             "|---|---|---|---|---|---|---|", agg("flat"), agg("tree")]
     tree = [r for r in rows if r["arm"] == "tree"]
     if tree:
         nodes = sum(r["nodes"] for r in tree) / len(tree)
@@ -346,7 +618,8 @@ def run_suite(make_llm, tasks: list[dict], tc: TestClient, core_module) -> list[
     for i, task in enumerate(tasks):
         llm = make_llm()
         flat = run_flat(llm, task)
-        rows.append({"arm": "flat", "task": i, **flat})
+        rows.append({"arm": "flat", "task": i,
+                     "tokens_in": llm.tokens_in, "tokens_out": llm.tokens_out, **flat})
         core_module.RUNS.clear()
         run_id = fresh_run(tc, task)
         tree_llm = make_llm()
@@ -354,6 +627,7 @@ def run_suite(make_llm, tasks: list[dict], tc: TestClient, core_module) -> list[
         tree = run_tree(tree_llm, task, tc, run_id)
         tree["seconds"] = round(time.time() - t0, 1)
         tree["calls"] = tree_llm.calls
+        tree["tokens_in"], tree["tokens_out"] = tree_llm.tokens_in, tree_llm.tokens_out
         rows.append({"arm": "tree", "task": i, **tree})
     return rows
 
@@ -362,12 +636,17 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--url", default=os.environ.get("OLLAMA_URL", "http://localhost:11434"))
     ap.add_argument("--model", default=os.environ.get("MODEL", "qwen2.5:3b"))
+    ap.add_argument("--suite", choices=("small", "big"), default="small",
+                    help="small: 12 single-corpus tasks; big: 20+-page corpora")
+    ap.add_argument("--pages", type=int, default=20,
+                    help="big suite: distractor pages per task (corpus-size knob)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip", type=int, default=0, help="drop the first N tasks")
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--out", default="", help="raw results JSON path")
     args = ap.parse_args(argv)
-    tasks = SUITE[args.skip:]
+    tasks = ((BIG_SUITE if args.pages == 20 else _build_big_suite(args.pages))
+             if args.suite == "big" else SUITE)[args.skip:]
     if args.limit:
         tasks = tasks[: args.limit]
 

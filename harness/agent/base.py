@@ -27,6 +27,11 @@ CFG = load()
 POLICY: dict[str, Any] = CFG["policy"]
 AGENT_ID = os.environ.get("AGENT_ID") or f"agent-{socket.gethostname()[-4:]}"  # unique per scaled container
 POLL = float(os.environ.get("POLL_INTERVAL", "2"))
+AGENT_THREADS = int(os.environ.get("AGENT_THREADS", "3"))
+"""Concurrent nodes handled by THIS agent process (independent branches run in
+parallel without --scale). Wall-time gains need an endpoint that serves
+concurrent requests (ollama num_parallel>1 / multiple models); a single-slot
+runner just queues them."""
 APPROVAL_TIMEOUT = float(os.environ.get("APPROVAL_TIMEOUT", "1800"))  # unanswered card gives up
 HEARTBEAT = float(os.environ.get("HEARTBEAT_SECONDS", POLICY.get("heartbeat_seconds", 5)))
 CORE = CFG["core_url"]
@@ -58,15 +63,22 @@ class BaseAgent:
         self.http = httpx.Client(base_url=CORE, timeout=30)
         self.phase = "idle"
         self.position: dict[str, str] = {"run_id": "", "node_id": ""}
+        self._held: dict[str, dict[str, str]] = {}   # node_id -> heartbeat payload
 
     # ---------- heartbeat (III-B Heartbeat) ----------
     def _heartbeat_loop(self) -> None:
-        """POST phase + position forever; keeps the claim lease alive during
-        long LLM calls. Failures are silent — liveness is best-effort."""
+        """POST phase + position forever; keeps EVERY held claim lease alive
+        during long LLM calls (concurrent handle() threads hold one lease each).
+        Failures are silent — liveness is best-effort."""
         while True:
             try:
-                self.http.post("/heartbeat", json={"agent_id": AGENT_ID,
-                                                   **self.position, "phase": self.phase})
+                held = list(self.__dict__.get("_held", {}).values())
+                if not held:
+                    held = [{"run_id": self.position.get("run_id", ""),
+                             "node_id": self.position.get("node_id", ""),
+                             "phase": self.phase}]
+                for pos in held:
+                    self.http.post("/heartbeat", json={"agent_id": AGENT_ID, **pos})
             except Exception:
                 pass
             time.sleep(HEARTBEAT)
@@ -74,6 +86,16 @@ class BaseAgent:
     def _set(self, phase: str, run_id: str = "", node_id: str = "") -> None:
         self.phase = phase
         self.position = {"run_id": run_id, "node_id": node_id}
+        if run_id and node_id:   # keep this node's lease beating (threads: several at once)
+            self.__dict__.setdefault("_held", {})[node_id] = {
+                "run_id": run_id, "node_id": node_id, "phase": phase}
+
+    def _release(self, node_id: str) -> None:
+        """A node finished (reported): its lease no longer needs beating."""
+        self.__dict__.setdefault("_held", {}).pop(node_id, None)
+        if not self.__dict__.get("_held"):
+            self.phase = "idle"
+            self.position = {"run_id": "", "node_id": ""}
 
     # ---------- run-state reads ----------
     def _upstream(self, run_id: str, node: dict[str, Any]) -> dict[str, Any]:
@@ -140,14 +162,25 @@ class BaseAgent:
                result: Any = None, hint: str = "", before: int = 0) -> None:
         """DONE/FAILED with the node's LLM-call delta (budget governor input)
         and measured token usage (the provider's own counts, opencode-style).
+        Real clients expose per-thread counts (llm.tl_counts): concurrent
+        handle() threads share one client, so deltas are taken per thread and
+        stay exact; plain counters fall back to the since-last-report marks.
         A 409 means the lease expired underneath us — the report is stale."""
-        tin = getattr(self.llm, "tokens_in", 0) - self._tok_mark[0]
-        tout = getattr(self.llm, "tokens_out", 0) - self._tok_mark[1]
-        self._tok_mark = (getattr(self.llm, "tokens_in", 0),
-                          getattr(self.llm, "tokens_out", 0))
+        tl = self.llm.tl_counts() if hasattr(self.llm, "tl_counts") else None
+        if tl is not None:
+            while len(tl) < 5:      # [calls, in, out, mark_in, mark_out]
+                tl.append(0)
+            calls, tin, tout = tl[0] - before, tl[1] - tl[3], tl[2] - tl[4]
+            tl[3], tl[4] = tl[1], tl[2]
+        else:
+            calls = self.llm.calls - before
+            tin = getattr(self.llm, "tokens_in", 0) - self._tok_mark[0]
+            tout = getattr(self.llm, "tokens_out", 0) - self._tok_mark[1]
+            self._tok_mark = (getattr(self.llm, "tokens_in", 0),
+                              getattr(self.llm, "tokens_out", 0))
         r = self.http.post(f"/runs/{run_id}/nodes/{node['id']}/result",
                            json={"state": state, "result": result, "hint": hint,
-                                 "llm_calls": self.llm.calls - before,
+                                 "llm_calls": calls,
                                  "tokens_in": tin, "tokens_out": tout,
                                  "agent_id": AGENT_ID})
         if r.status_code == 409:

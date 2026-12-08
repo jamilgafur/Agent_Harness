@@ -84,3 +84,56 @@ def test_canned_sandbox_serves_corpus_through_any_retrieval_tool(monkeypatch):
 
     bad = run("boomerang", {"path": "x"})
     assert bad["rc"] == -1 and "not in scope" in bad["stderr"]
+
+
+def test_big_suite_is_scorable_scattered_and_decoy_clean():
+    # the decomposition home field: every fact findable, each on its OWN page,
+    # and no distractor page may ever false-hit an expected substring
+    assert len(bench.BIG_SUITE) == 6
+    for task in bench.BIG_SUITE:
+        assert len(task["parts"]) == 4
+        assert len(task["pages"]) == 24          # 4 planted + 20 distractors
+        homes: dict[str, list[str]] = {}
+        for name, text in task["pages"].items():
+            hits = [e for e in task["parts"].values() if e.lower() in text.lower()]
+            if hits:
+                for e in hits:
+                    homes.setdefault(e, []).append(name)
+            else:
+                for e in task["parts"].values():
+                    assert e.lower() not in text.lower(), (name, e)
+        assert set(homes) == set(task["parts"].values())
+        assert all(len(v) == 1 for v in homes.values()), homes
+        assert len({v[0] for v in homes.values()}) == 4, homes
+    # corpus-size knob: distractor count is configurable end to end
+    assert len(bench._build_big_suite(distractors=4)[0]["pages"]) == 8
+
+
+def test_big_suite_retrieval_serves_pages_and_material_labels_them():
+    task = bench.BIG_SUITE[0]
+    assert "### vellmar-construction.md" in bench.material(task)
+    run = lambda tool, args: asyncio.run(bench._canned_exec(tool, args))  # noqa: E731
+    old = bench._PAGES.copy()
+    bench._PAGES.clear()
+    bench._PAGES.update(task["pages"])
+    try:
+        hits = run("web_search", {"query": "tower height Vellmar lift bridge"})["results"]
+        assert hits and any("74.5" in h["page_text"] for h in hits)
+        assert all(h["url"].startswith("https://canned.local/") for h in hits)
+        assert "Brennmark" in run("read_file", {"path": "vellmar-operations.md"})["content"]
+    finally:
+        bench._PAGES.clear()
+        bench._PAGES.update(old)
+
+
+def test_report_shows_tokens_per_arm():
+    rows = [
+        {"arm": "flat", "task": 0, "covered": 4, "total": 4, "calls": 1, "seconds": 5.0,
+         "tokens_in": 1000, "tokens_out": 40},
+        {"arm": "tree", "task": 0, "covered": 4, "total": 4, "calls": 7, "seconds": 60.0,
+         "tokens_in": 7000, "tokens_out": 700, "nodes": 7, "max_depth": 2,
+         "settled": True, "grounded": True},
+    ]
+    out = bench.report(rows, "m")
+    assert "| flat | 4/4 (100%) | 1/1 | 1.0 | 5.0 | 1000 | 40 |" in out
+    assert "tok in/task" in out and "tok out/task" in out

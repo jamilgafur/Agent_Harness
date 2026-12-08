@@ -33,7 +33,8 @@ class Agent(PlannerMixin, WriterMixin, JudgeMixin, BaseAgent):
         run_id, node, inputs = claim["run_id"], claim["node"], claim["inputs"]
         pro = claim.get("prompts")
         pa = resolve_params(claim.get("params"))
-        calls_before = self.llm.calls
+        tl0 = self.llm.tl_counts() if hasattr(self.llm, "tl_counts") else None
+        calls_before = tl0[0] if tl0 is not None else self.llm.calls
         try:
             if node.get("tool"):
                 if node["tool"] in ("llm", pa["sink_tool"]):  # virtual: synthesize from neighbor results
@@ -132,8 +133,39 @@ class Agent(PlannerMixin, WriterMixin, JudgeMixin, BaseAgent):
                             {**node, "hint": f"previous decomposition rejected: {errs}"},
                             ctx, claim["tools"], claim["max_depth"],
                             claim.get("constraints"), claim.get("context"), pro, pa)
-                self.report(run_id, node, "FAILED",
-                            hint=f"cannot decompose: {last}", before=calls_before)
+                # graceful degradation: a plan that never validates becomes ONE
+                # direct answer (the flat call) instead of an escalated empty head —
+                # and instead of the next claim burning a dozen more calls on the
+                # same unproducible plan (live: qwen3:4b spent 36 calls/task here).
+                # With no gatherers there is no evidence either: make the minimal
+                # decomposed step ourselves — one gather, then answer from it.
+                res: dict[str, Any] = {}
+                if not ctx and "web_search" in (claim.get("tools") or {}):
+                    res = self.exec_via_core(run_id, {**node, "tool": "web_search",
+                                                      "args": {"query": str(node["intent"])[:200]}})
+                    if res.get("rc", 0) >= 0:
+                        ctx = {f"{node['id']}.gather": res}
+                try:
+                    text = self._write_answer(
+                        run_id, node, ctx, _material(ctx),
+                        claim.get("constraints") or [], pro, pa, claim.get("tools"))
+                except Exception as e:
+                    if _llm_down(e):
+                        raise
+                    text = ""
+                if _llm_ok(text):
+                    result = {"text": "*(plan step failed after "
+                                      f"{POLICY['max_repairs'] + 1} tries"
+                                      " — answered directly)*\n" + text
+                                      + _sources(ctx)}
+                    if res.get("results"):   # keep the grounding trail auditable
+                        result["results"] = res["results"]
+                    self.report(run_id, node, "DONE", result=result,
+                                hint=f"decompose fallback: {last}",
+                                before=calls_before)
+                else:
+                    self.report(run_id, node, "FAILED",
+                                hint=f"cannot decompose: {last}", before=calls_before)
         except Exception as e:  # network blip, LLM down, ...
             if _llm_down(e) and node["attempts"] < POLICY["max_repairs"]:
                 # runner wedged/down: RELEASE silently — no report, no spent repair.
@@ -151,19 +183,33 @@ class Agent(PlannerMixin, WriterMixin, JudgeMixin, BaseAgent):
             except Exception:
                 pass
         finally:
-            self._set("idle")
+            self._release(node["id"])   # its lease no longer needs beating
+
+    def _handle_claimed(self, claim: dict[str, Any],
+                        sem: threading.Semaphore) -> None:
+        try:
+            self.handle(claim)
+        finally:
+            sem.release()
 
     def run(self) -> None:
-        """Claim loop: poll core for ready work forever; back off on errors."""
+        """Claim loop: poll core for ready work forever; back off on errors.
+        Independent branches run CONCURRENTLY up to AGENT_THREADS (each claim
+        keeps its own lease via the multi-position heartbeat) — one node per
+        claim, several claims in flight per agent process."""
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
         print(f"[{AGENT_ID}] polling {base.CORE} "
-              f"(llm={self.llm.endpoint} model={base.CFG['model']})")
+              f"(llm={self.llm.endpoint} model={base.CFG['model']} "
+              f"threads={base.AGENT_THREADS})")
+        sem = threading.Semaphore(base.AGENT_THREADS)
         while True:
             try:
                 claim = self.http.post("/claim", json={"agent_id": AGENT_ID}).json()
                 if claim.get("node"):
                     print(f"[{AGENT_ID}] claimed {claim['node']['id']}: {claim['node']['intent'][:80]}")
-                    self.handle(claim)
+                    sem.acquire()
+                    threading.Thread(target=self._handle_claimed,
+                                      args=(claim, sem), daemon=True).start()
                 else:
                     self._set("idle")
                     time.sleep(base.POLL)
